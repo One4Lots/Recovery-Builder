@@ -1,0 +1,4 @@
+bandit==1.9.4
+mypy==2.5.0
+ruff==0.17.8
+shellcheck-py==0.12.0.1

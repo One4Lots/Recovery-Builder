@@ -1,0 +1,678 @@
+name: 🦊 OrangeFox Recovery · Xiaomi miatoll
+run-name: "🦊 miatoll · ${{ inputs.sync_branch }} · ${{ inputs.fox_build_type }} · Android ${{ inputs.android_variant }} · ubuntu-latest · ${{ inputs.execution_mode }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      android_variant:
+        description: Android lunch variant (separate from OrangeFox stable/beta/unofficial classification)
+        type: choice
+        required: true
+        default: eng
+        options:
+          - eng
+          - userdebug
+      fox_build_type:
+        description: OrangeFox runtime classification reported by recovery
+        type: choice
+        required: true
+        default: stable
+        options:
+          - stable
+          - beta
+          - unofficial
+      sync_branch:
+        description: OrangeFox manifest branch to sync
+        type: string
+        required: true
+        default: fox_16.0
+      clean_build:
+        description: Clear out/ (including restored ccache) but keep synced sources
+        type: boolean
+        required: true
+        default: false
+      execution_mode:
+        description: Full build, validation-only package preflight, or destructive runner setup test
+        type: choice
+        required: true
+        default: full_build
+        options:
+          - full_build
+          - package_preflight
+          - runner_setup
+      publish_release:
+        description: Publish the verified full-build bundle as a public GitHub Release
+        type: boolean
+        required: true
+        default: false
+      send_telegram:
+        description: Send one successful-build ZIP post (opt in explicitly)
+        type: boolean
+        required: true
+        default: false
+      telegram_destination:
+        description: Telegram target whose repository secret will be used
+        type: choice
+        required: true
+        default: personal
+        options:
+          - personal
+          - channel
+
+concurrency:
+  group: orangefox-miatoll-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+permissions: {}
+
+env:
+  TZ: Asia/Dhaka
+  LANG: C.UTF-8
+  LC_ALL: C.UTF-8
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  quality:
+    name: Repository quality · tests, security, and Ubuntu package preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Check out project source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 · Node 24
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install pinned development checks in an isolated environment
+        run: |
+          set -euo pipefail
+          quality_venv="$RUNNER_TEMP/recovery-builder-quality-venv"
+          python3 -m venv "$quality_venv"
+          "$quality_venv/bin/python" -m pip install \
+            --disable-pip-version-check \
+            --requirement requirements-dev.txt
+          printf '%s/bin\n' "$quality_venv" >> "$GITHUB_PATH"
+
+      - name: Run tests, ShellCheck, Python style/type, and security checks
+        run: bash scripts/validate_project.sh
+
+      - name: Check Markdown and workflow formatting
+        run: bash scripts/validate_docs.sh
+
+      - name: Resolve Android host packages without installing them
+        env:
+          RUNNER_OS_INPUT: ubuntu-latest
+        run: bash scripts/validate_runner_packages.sh
+
+      - name: Summarize repository and host-package checks
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+          EXECUTION_MODE: ${{ inputs.execution_mode }}
+        run: |
+          {
+            echo '## 🧪 Repository and Ubuntu package preflight'
+            echo
+            echo "- **Status:** ${JOB_STATUS}"
+            echo "- **Execution mode:** ${EXECUTION_MODE}"
+            echo "- **Runner:** ubuntu-latest → ${ImageOS:-unknown} ${ImageVersion:-unknown}"
+            echo '- APT resolved packages without installing them or changing Android source trees.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: >-
+      Build · miatoll · ${{ inputs.fox_build_type }} · Android ${{ inputs.android_variant }} ·
+      ubuntu-latest
+    needs: quality
+    if: needs.quality.result == 'success' && inputs.execution_mode != 'package_preflight'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    outputs:
+      release_tag: ${{ steps.compile.outputs.release_tag }}
+      artifact_name: ${{ steps.compile.outputs.artifact_name }}
+      orangefox_version: ${{ steps.compile.outputs.orangefox_version }}
+      fox_build_type: ${{ steps.compile.outputs.fox_build_type }}
+      fox_variant: ${{ steps.compile.outputs.fox_variant }}
+      fox_codebase: ${{ steps.compile.outputs.fox_codebase }}
+      android_variant: ${{ steps.compile.outputs.android_variant }}
+      build_date: ${{ steps.compile.outputs.build_date }}
+      build_date_iso: ${{ steps.compile.outputs.build_date_iso }}
+      build_time: ${{ steps.compile.outputs.build_time }}
+      build_duration: ${{ steps.compile.outputs.build_duration }}
+      build_started_at: ${{ steps.compile.outputs.build_started_at }}
+      build_start_epoch: ${{ steps.started.outputs.build_start_epoch }}
+      build_duration_seconds: ${{ steps.compile.outputs.build_duration_seconds }}
+      zip_name: ${{ steps.compile.outputs.zip_name }}
+      zip_md5: ${{ steps.compile.outputs.zip_md5 }}
+      zip_sha256: ${{ steps.compile.outputs.zip_sha256 }}
+      zip_size_bytes: ${{ steps.compile.outputs.zip_size_bytes }}
+      image_name: ${{ steps.compile.outputs.image_name }}
+      image_md5: ${{ steps.compile.outputs.image_md5 }}
+      image_sha256: ${{ steps.compile.outputs.image_sha256 }}
+      image_size_bytes: ${{ steps.compile.outputs.image_size_bytes }}
+      device_tree_commit: ${{ steps.compile.outputs.device_tree_commit }}
+      manifest_commit: ${{ steps.compile.outputs.manifest_commit }}
+      runner_image: ${{ steps.compile.outputs.runner_image }}
+
+    steps:
+      - name: Check out workflow scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 · Node 24
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Record Dhaka build start time
+        id: started
+        if: inputs.execution_mode == 'full_build'
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          export TZ=Asia/Dhaka
+          BUILD_START_EPOCH="$(date +%s)"
+          BUILD_STARTED_AT="$(date '+%d %b %Y, %I:%M %p UTC%:z (Asia/Dhaka)')"
+          {
+            printf 'BUILD_START_EPOCH=%s\n' "$BUILD_START_EPOCH"
+            printf 'BUILD_STARTED_AT=%s\n' "$BUILD_STARTED_AT"
+          } >> "$GITHUB_ENV"
+          {
+            printf 'build_start_epoch=%s\n' "$BUILD_START_EPOCH"
+            printf 'build_started_at=%s\n' "$BUILD_STARTED_AT"
+          } >> "$GITHUB_OUTPUT"
+          printf 'RUN_URL=%s\n' "$RUN_URL" >> "$GITHUB_ENV"
+
+      - name: Minimize runner footprint, install dependencies, and allocate 30 GiB swap
+        id: setup
+        run: |
+          set -euo pipefail
+          bash scripts/setup_runner.sh 2>&1 | tee runner-setup.log
+
+      - name: Restore ccache · miatoll fox_16.0
+        if: inputs.execution_mode == 'full_build'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 · Node 24
+        with:
+          path: ${{ steps.setup.outputs.ccache_dir }}
+          key: ccache-miatoll-fox_16.0-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ccache-miatoll-fox_16.0-${{ runner.os }}-
+
+      - name: Sync OrangeFox and build recoveryimage
+        id: compile
+        if: inputs.execution_mode == 'full_build'
+        env:
+          DEVICE_CODENAME: miatoll
+          DEVICE_TREE_REPO: https://github.com/One4Lots/device_xiaomi_miatoll.git
+          DEVICE_TREE_BRANCH: fox_16.0
+          MANIFEST_URL: https://gitlab.com/OrangeFox/Manifest.git
+          SYNC_BRANCH: ${{ inputs.sync_branch }}
+          ANDROID_VARIANT: ${{ inputs.android_variant }}
+          FOX_BUILD_TYPE_INPUT: ${{ inputs.fox_build_type }}
+          BUILD_TARGET: recoveryimage
+          CLEAN_BUILD: ${{ inputs.clean_build }}
+          CCACHE_DIR: ${{ steps.setup.outputs.ccache_dir }}
+          CCACHE_MAXSIZE: 10G
+          RUNNER_OS_INPUT: ubuntu-latest
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: bash scripts/sync_and_build.sh
+
+      - name: Release temporary swap and reclaim disk
+        if: always() && steps.setup.outputs.swap_file != ''
+        continue-on-error: true
+        env:
+          SWAP_FILE: ${{ steps.setup.outputs.swap_file }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091 # Helper is checked out with this workflow.
+          source "$GITHUB_WORKSPACE/scripts/swap_utils.sh"
+          runner_temp_root="${RUNNER_TEMP:-}"
+          while [[ "$runner_temp_root" != '/' && "$runner_temp_root" == */ ]]; do
+            runner_temp_root="${runner_temp_root%/}"
+          done
+          case "$SWAP_FILE" in
+            "$runner_temp_root"/orangefox-swap-*.swap|/mnt/orangefox-swap-*.swap) ;;
+            *)
+              echo '::warning::Refusing to clean an unexpected swapfile path.'
+              exit 0
+              ;;
+          esac
+
+          run_privileged() {
+            if [[ "$EUID" -eq 0 ]]; then
+              "$@"
+            else
+              sudo "$@"
+            fi
+          }
+
+          swap_status=0
+          swap_path_is_active "$SWAP_FILE" /proc/swaps || swap_status=$?
+          if [[ "$swap_status" -eq 0 ]]; then
+            if ! run_privileged swapoff "$SWAP_FILE"; then
+              echo '::warning::Could not deactivate temporary swap; leaving it in place.'
+              exit 0
+            fi
+            swap_status=0
+            swap_path_is_active "$SWAP_FILE" /proc/swaps || swap_status=$?
+          fi
+          if [[ "$swap_status" -ne 1 ]]; then
+            echo '::warning::Could not verify temporary swap is inactive; leaving it in place.'
+            cat /proc/swaps || true
+            exit 0
+          fi
+          if [[ -e "$SWAP_FILE" || -L "$SWAP_FILE" ]]; then
+            if ! run_privileged rm -f -- "$SWAP_FILE"; then
+              echo '::warning::Could not remove the inactive temporary swapfile.'
+              run_privileged stat -c 'owner=%U:%G mode=%a size=%s bytes' "$SWAP_FILE" || true
+              run_privileged lsattr -d "$SWAP_FILE" || true
+              exit 0
+            fi
+          fi
+          if [[ -e "$SWAP_FILE" || -L "$SWAP_FILE" ]]; then
+            echo '::warning::Temporary swapfile still exists after cleanup.'
+            exit 0
+          fi
+          echo 'Temporary swapfile is verified inactive and removed.'
+
+      - name: Upload verified build bundle
+        if: success() && inputs.execution_mode == 'full_build'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 · Node 24
+        with:
+          name: ${{ steps.compile.outputs.artifact_name }}
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+      - name: Upload setup/build diagnostics after failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 · Node 24
+        with:
+          name: orangefox-miatoll-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            runner-setup.log
+            build.log
+            artifacts/source-manifest.xml
+            artifacts/ci-trim-manifest.xml
+            artifacts/device-tree-property-adjustment.json
+          if-no-files-found: ignore
+          retention-days: 7
+          compression-level: 0
+
+      - name: Runner and build summary
+        if: always()
+        env:
+          FINAL_STATUS: ${{ job.status }}
+          EXECUTION_MODE: ${{ inputs.execution_mode }}
+          ANDROID_VARIANT: ${{ inputs.android_variant }}
+        run: |
+          set -euo pipefail
+          if [[ "$EXECUTION_MODE" == 'full_build' ]]; then
+            # shellcheck disable=SC2016 # Keep literal Markdown code ticks in the step summary.
+            target_summary='`adbd recoveryimage` (dedicated 128 MiB recovery partition)'
+          elif [[ "$FINAL_STATUS" == 'success' ]]; then
+            target_summary='Runner setup verified; Android source sync/compile skipped.'
+          else
+            target_summary='Runner setup failed or was incomplete; Android source sync/compile skipped.'
+          fi
+          {
+            echo '## 🦊 OrangeFox · Xiaomi miatoll'
+            echo
+            echo "- **Job status:** ${FINAL_STATUS}"
+            echo "- **Execution mode:** ${EXECUTION_MODE}"
+            echo "- **Runner:** ubuntu-latest → ${ImageOS:-unknown} ${ImageVersion:-unknown}"
+            echo '- **Runner gate:** repository tests and Android package resolution on ubuntu-latest.'
+            echo "- **Build target:** ${target_summary}"
+            echo "- **Android build variant:** ${ANDROID_VARIANT}"
+            echo "- **Timezone:** Asia/Dhaka (UTC+06:00)"
+            echo "- **Last build phase:** ${BUILD_PHASE:-not started} (${BUILD_PHASE_STATUS:-unknown})"
+            echo
+            echo '```text'
+            df -hT || true
+            echo
+            free -h || true
+            echo
+            cat /proc/swaps || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          df -hT || true
+          free -h || true
+
+  publish:
+    name: Publish verified GitHub Release
+    needs: build
+    if: needs.build.result == 'success' && inputs.execution_mode == 'full_build' && inputs.publish_release
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    outputs:
+      url: ${{ steps.release.outputs.url }}
+    steps:
+      - name: Check out the release verifier
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 · Node 24
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Download the build bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2 · Node 24
+        with:
+          name: ${{ needs.build.outputs.artifact_name }}
+          path: release-assets
+
+      - name: Verify checksums and device-safety metadata
+        id: verify
+        env:
+          RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
+          EXPECTED_FOX_BUILD_TYPE: ${{ needs.build.outputs.fox_build_type }}
+        run:
+          python3 scripts/verify_release_bundle.py "$GITHUB_WORKSPACE/release-assets" "$RELEASE_TAG"
+          "$EXPECTED_FOX_BUILD_TYPE"
+
+      - name: Create a draft, verify three assets, and publish
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
+          FOX_BUILD_TYPE: ${{ needs.build.outputs.fox_build_type }}
+          RELEASE_TITLE:
+            "🦊 OrangeFox ${{ needs.build.outputs.orangefox_version }} · Xiaomi miatoll · ${{
+            needs.build.outputs.build_date }} · ${{ needs.build.outputs.fox_build_type }}"
+          TARGET_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          ASSET_DIR="$GITHUB_WORKSPACE/release-assets"
+          release_assets=(
+            "$ASSET_DIR/${RELEASE_TAG}.zip"
+            "$ASSET_DIR/${RELEASE_TAG}-recovery.img"
+            "$ASSET_DIR/MD5SUMS.txt"
+          )
+          for asset in "${release_assets[@]}"; do
+            if [[ ! -f "$asset" || -L "$asset" ]]; then
+              echo '::error::A verified public release asset is missing or unsafe.'
+              exit 1
+            fi
+          done
+
+          # Fail closed if the tag lookup itself is unavailable; only HTTP 404 means unused.
+          tag_probe_error="$RUNNER_TEMP/orangefox-tag-probe.err"
+          set +e
+          gh api "repos/${GH_REPO}/git/ref/tags/${RELEASE_TAG}" >/dev/null 2>"$tag_probe_error"
+          tag_probe_status=$?
+          set -e
+          if [[ "$tag_probe_status" -eq 0 ]]; then
+            echo "::error::Release tag ${RELEASE_TAG} already exists; refusing to overwrite it."
+            exit 1
+          fi
+          if ! grep -q 'HTTP 404' "$tag_probe_error"; then
+            echo '::error::Could not verify that the release tag is unused; refusing to publish.'
+            exit 1
+          fi
+          rm -f -- "$tag_probe_error"
+
+          release_options=(
+            --repo "$GH_REPO"
+            --title "$RELEASE_TITLE"
+            --notes-file "$ASSET_DIR/release-notes.md"
+            --target "$TARGET_COMMIT"
+            --draft
+          )
+          gh release create "$RELEASE_TAG" "${release_assets[@]}" "${release_options[@]}"
+
+          expected_assets="$(printf '%s\n' "${release_assets[@]##*/}" | sort)"
+          actual_assets="$(gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json assets --jq '[.assets[].name] | sort | .[]')"
+          if [[ "$actual_assets" != "$expected_assets" ]]; then
+            echo '::error::Draft release assets are not exactly ZIP, recovery image, and MD5SUMS.txt.'
+            exit 1
+          fi
+
+          if [[ "$FOX_BUILD_TYPE" == 'Stable' ]]; then
+            gh release edit "$RELEASE_TAG" --repo "$GH_REPO" --draft=false --latest
+            expected_prerelease='false'
+          else
+            gh release edit "$RELEASE_TAG" --repo "$GH_REPO" --draft=false --prerelease
+            expected_prerelease='true'
+          fi
+          release_url="$(gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json url --jq '.url')"
+          is_draft="$(gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json isDraft --jq '.isDraft')"
+          is_prerelease="$(gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json isPrerelease --jq '.isPrerelease')"
+          if [[ "$release_url" != https://* || "$is_draft" != 'false' || "$is_prerelease" != "$expected_prerelease" ]]; then
+            echo '::error::Published release state does not match the selected build type.'
+            exit 1
+          fi
+          printf 'url=%s\n' "$release_url" >> "$GITHUB_OUTPUT"
+          {
+            echo '## 🎉 GitHub Release published'
+            echo
+            echo "- **Release:** [${RELEASE_TAG}](${release_url})"
+            echo "- **Title:** ${RELEASE_TITLE}"
+            echo '- **Public assets:** flashable ZIP, recovery image, and one MD5SUMS.txt'
+            echo '- **Publication:** draft assets verified before the release was published'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  telegram:
+    name: Send one successful-build ZIP post
+    needs: build
+    if: needs.build.result == 'success' && inputs.execution_mode == 'full_build' && inputs.send_telegram
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the verified upload client
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 · Node 24
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Download the verified build bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2 · Node 24
+        with:
+          name: ${{ needs.build.outputs.artifact_name }}
+          path: release-assets
+
+      - name: Verify ZIP and recovery bundle before sending
+        env:
+          RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
+          EXPECTED_FOX_BUILD_TYPE: ${{ needs.build.outputs.fox_build_type }}
+        run:
+          python3 -B scripts/verify_release_bundle.py "$GITHUB_WORKSPACE/release-assets" "$RELEASE_TAG"
+          "$EXPECTED_FOX_BUILD_TYPE"
+
+      - name: Check whether the selected Telegram destination is configured
+        id: telegram_credentials
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_PERSONAL_CHAT_ID: ${{ secrets.TELEGRAM_PERSONAL_CHAT_ID }}
+          TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          TELEGRAM_DESTINATION: ${{ inputs.telegram_destination }}
+          ZIP_SIZE_BYTES: ${{ needs.build.outputs.zip_size_bytes }}
+        run: |
+          set -euo pipefail
+          ready=false
+          destination_chat_id=''
+          case "$TELEGRAM_DESTINATION" in
+            personal) destination_chat_id="${TELEGRAM_PERSONAL_CHAT_ID:-}" ;;
+            channel) destination_chat_id="${TELEGRAM_CHANNEL_ID:-}" ;;
+          esac
+          if [[ -n "${TELEGRAM_BOT_TOKEN:-}" && "$destination_chat_id" =~ ^(-?[0-9]{1,20}|@[A-Za-z0-9_]{5,32})$ ]]; then
+            ready=true
+          fi
+          if [[ ! "$ZIP_SIZE_BYTES" =~ ^[0-9]+$ ]]; then
+            echo '::error::Build output ZIP size is missing or malformed.'
+            exit 1
+          fi
+          if ((ZIP_SIZE_BYTES > 2000000000)); then
+            ready=false
+            echo '::notice::The local Telegram Bot API limit is 2,000,000,000 bytes; ZIP delivery will be skipped.'
+          elif ((ZIP_SIZE_BYTES > 52428800)) && [[ -z "${TELEGRAM_API_ID:-}" || -z "${TELEGRAM_API_HASH:-}" ]]; then
+            ready=false
+          fi
+          printf 'ready=%s\n' "$ready" >> "$GITHUB_OUTPUT"
+          if [[ "$ready" != true ]]; then
+            echo '::notice::Telegram credentials are incomplete for the selected destination or ZIP size; build and release will continue without a post.'
+          fi
+
+      - name: Build the official local Bot API server for ZIPs over 50 MiB
+        id: local_api_build
+        if: steps.telegram_credentials.outputs.ready == 'true' && fromJSON(needs.build.outputs.zip_size_bytes) > 52428800
+        continue-on-error: true
+        run: bash scripts/build_telegram_bot_api.sh
+
+      - name: Release the cloud API bot session for local-server migration
+        id: local_api_logout_cloud
+        if:
+          steps.telegram_credentials.outputs.ready == 'true' && fromJSON(needs.build.outputs.zip_size_bytes) > 52428800
+          && steps.local_api_build.outcome == 'success'
+        continue-on-error: true
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: python3 -B scripts/notify_telegram.py --logout-cloud
+
+      - name: Start the loopback-only local Bot API server
+        id: local_api_start
+        if:
+          steps.telegram_credentials.outputs.ready == 'true' && fromJSON(needs.build.outputs.zip_size_bytes) > 52428800
+          && steps.local_api_build.outcome == 'success' && steps.local_api_logout_cloud.outcome == 'success'
+        continue-on-error: true
+        env:
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${TELEGRAM_API_ID:-}" || -z "${TELEGRAM_API_HASH:-}" ]]; then
+            echo '::error::ZIPs over 50 MiB require the TELEGRAM_API_ID and TELEGRAM_API_HASH repository secrets.'
+            exit 1
+          fi
+
+          server="$RUNNER_TEMP/telegram-bot-api-install/bin/telegram-bot-api"
+          [[ -x "$server" ]] || { echo '::error::The pinned local Bot API server is not installed.'; exit 1; }
+          data_dir="$RUNNER_TEMP/telegram-bot-api-data"
+          files_dir="$data_dir/files"
+          temp_dir="$data_dir/tmp"
+          log_file="$RUNNER_TEMP/telegram-bot-api-server.log"
+          mkdir -p "$data_dir" "$files_dir" "$temp_dir"
+
+          (
+            TELEGRAM_API_ID="$TELEGRAM_API_ID" \
+              TELEGRAM_API_HASH="$TELEGRAM_API_HASH" \
+              exec "$server" --local --http-port=8081 --http-ip-address=127.0.0.1 \
+                --dir="$data_dir" --files-dir="$files_dir" --temp-dir="$temp_dir"
+          ) >"$log_file" 2>&1 &
+          server_pid=$!
+          printf 'server_pid=%s\n' "$server_pid" >> "$GITHUB_OUTPUT"
+
+          ready=false
+          for _ in {1..120}; do
+            if ! kill -0 "$server_pid" 2>/dev/null; then
+              echo '::error::The local Telegram Bot API server exited before becoming ready.'
+              exit 1
+            fi
+            if (exec 3<>/dev/tcp/127.0.0.1/8081) 2>/dev/null; then
+              ready=true
+              break
+            fi
+            sleep 1
+          done
+          [[ "$ready" == true ]] || { echo '::error::Local Telegram Bot API did not open its loopback port.'; exit 1; }
+          echo 'Local Bot API server is listening on loopback for this upload job.'
+
+      - name: Send one ZIP document with the requested build fields
+        id: deliver
+        if: always() && steps.telegram_credentials.outputs.ready == 'true' &&
+          (fromJSON(needs.build.outputs.zip_size_bytes) <= 52428800 || (steps.local_api_build.outcome == 'success' &&
+          steps.local_api_logout_cloud.outcome == 'success' && steps.local_api_start.outcome == 'success'))
+        continue-on-error: true
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_PERSONAL_CHAT_ID: ${{ secrets.TELEGRAM_PERSONAL_CHAT_ID }}
+          TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
+          TELEGRAM_DESTINATION: ${{ inputs.telegram_destination }}
+          TELEGRAM_API_BASE_URL:
+            ${{ fromJSON(needs.build.outputs.zip_size_bytes) > 52428800 && 'http://127.0.0.1:8081' ||
+            'https://api.telegram.org' }}
+          TELEGRAM_LOCAL_API: ${{ fromJSON(needs.build.outputs.zip_size_bytes) > 52428800 }}
+          ZIP_PATH: ${{ github.workspace }}/release-assets/${{ needs.build.outputs.zip_name }}
+          ZIP_SIZE_BYTES: ${{ needs.build.outputs.zip_size_bytes }}
+          ZIP_MD5: ${{ needs.build.outputs.zip_md5 }}
+          DEVICE_CODENAME: miatoll
+          FOX_VARIANT: ${{ needs.build.outputs.fox_variant }}
+          FOX_VERSION: ${{ needs.build.outputs.orangefox_version }}
+          FOX_CODEBASE: ${{ needs.build.outputs.fox_codebase }}
+          BUILD_DURATION: ${{ needs.build.outputs.build_duration }}
+          BUILD_DATE: ${{ needs.build.outputs.build_date_iso }}
+        run: python3 -B scripts/notify_telegram.py --zip "$ZIP_PATH"
+
+      - name: Release the temporary local Bot API session
+        id: local_api_logout_local
+        if: always() && steps.local_api_start.outputs.server_pid != ''
+        continue-on-error: true
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_API_BASE_URL: http://127.0.0.1:8081
+        run: python3 -B scripts/notify_telegram.py --logout-local
+
+      - name: Stop the temporary local Bot API server
+        if: always() && steps.local_api_start.outputs.server_pid != ''
+        env:
+          TELEGRAM_BOT_API_PID: ${{ steps.local_api_start.outputs.server_pid }}
+        run: |
+          set -euo pipefail
+          if kill -0 "$TELEGRAM_BOT_API_PID" 2>/dev/null; then
+            kill "$TELEGRAM_BOT_API_PID"
+            for _ in {1..10}; do
+              kill -0 "$TELEGRAM_BOT_API_PID" 2>/dev/null || break
+              sleep 1
+            done
+          fi
+
+      - name: Record Telegram delivery attempt
+        if: always()
+        env:
+          ZIP_SIZE_BYTES: ${{ needs.build.outputs.zip_size_bytes }}
+          CREDENTIALS_READY: ${{ steps.telegram_credentials.outputs.ready }}
+          API_BUILD_RESULT: ${{ steps.local_api_build.outcome }}
+          CLOUD_LOGOUT_RESULT: ${{ steps.local_api_logout_cloud.outcome }}
+          API_START_RESULT: ${{ steps.local_api_start.outcome }}
+          DELIVERY_RESULT: ${{ steps.deliver.outcome }}
+          LOCAL_LOGOUT_RESULT: ${{ steps.local_api_logout_local.outcome }}
+        run: |
+          set -euo pipefail
+          if ((ZIP_SIZE_BYTES > 2000000000)); then
+            delivery_note='Skipped: ZIP exceeds the local Bot API 2,000,000,000-byte limit.'
+          elif [[ "$CREDENTIALS_READY" != 'true' ]]; then
+            delivery_note='Skipped: Telegram credentials for the selected destination or ZIP size are missing.'
+          elif ((ZIP_SIZE_BYTES > 52428800)) && [[ "$API_BUILD_RESULT" != 'success' ]]; then
+            delivery_note='Skipped: official local Bot API build failed; see the build log.'
+          elif ((ZIP_SIZE_BYTES > 52428800)) && [[ "$CLOUD_LOGOUT_RESULT" != 'success' ]]; then
+            delivery_note='Skipped: cloud Bot API session could not be released for local-server migration.'
+          elif ((ZIP_SIZE_BYTES > 52428800)) && [[ "$API_START_RESULT" != 'success' ]]; then
+            delivery_note='Skipped: local Bot API server did not start; verify API ID/hash secrets.'
+          elif [[ "$DELIVERY_RESULT" == 'success' ]]; then
+            delivery_note='Upload client completed; inspect its event log for sent status.'
+          elif [[ "$DELIVERY_RESULT" == 'skipped' ]]; then
+            delivery_note='Skipped after an upload prerequisite failed.'
+          else
+            delivery_note='Upload attempted; the client reports a best-effort result above.'
+          fi
+          if ((ZIP_SIZE_BYTES > 52428800)) && [[ "$API_START_RESULT" == 'success' && "$LOCAL_LOGOUT_RESULT" != 'success' ]]; then
+            delivery_note="${delivery_note} The temporary local Bot API session was not released cleanly."
+          fi
+          {
+            echo '## 📣 Telegram ZIP delivery'
+            echo
+            echo "- ${delivery_note}"
+            echo "- **ZIP size:** ${ZIP_SIZE_BYTES} bytes"
+            echo '- No start, failure, or separate status message is sent.'
+          } >> "$GITHUB_STEP_SUMMARY"
