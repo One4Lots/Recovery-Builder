@@ -1,0 +1,20 @@
+# Build products and workflow diagnostics
+/artifacts/
+/release-assets/
+/runner-setup.log
+/build.log
+/release-notes.md
+
+# Local Android workspaces and compiler caches
+/out/
+/.repo/
+/.ccache/
+/.runner-temp/
+/.ruff_cache/
+/.pytest_cache/
+/.mypy_cache/
+
+# Python-generated files and local tooling
+__pycache__/
+*.py[cod]
+/.venv/
