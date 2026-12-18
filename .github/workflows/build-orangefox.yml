@@ -58,10 +58,10 @@ on:
         required: true
         default: false
       send_telegram:
-        description: Send one successful-build ZIP post
+        description: Send one successful-build ZIP post (opt in explicitly)
         type: boolean
         required: true
-        default: true
+        default: false
       telegram_destination:
         description: Telegram target whose repository secret will be used
         type: choice
@@ -88,6 +88,35 @@ env:
   PYTHONUNBUFFERED: "1"
 
 jobs:
+  quality:
+    name: Repository quality · tests, formatting, and security
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Check out project source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 · Node 24
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install pinned development checks in an isolated environment
+        run: |
+          set -euo pipefail
+          quality_venv="$RUNNER_TEMP/recovery-builder-quality-venv"
+          python3 -m venv "$quality_venv"
+          "$quality_venv/bin/python" -m pip install \
+            --disable-pip-version-check \
+            --requirement requirements-dev.txt
+          printf '%s/bin\n' "$quality_venv" >> "$GITHUB_PATH"
+
+      - name: Run tests, ShellCheck, Python style/type, and security checks
+        run: bash scripts/validate_project.sh
+
+      - name: Check Markdown and workflow formatting
+        run: bash scripts/validate_docs.sh
+
   runner-compatibility:
     name: "Ubuntu ${{ matrix.os }} · scripts, tests, and APT resolution"
     runs-on: ${{ matrix.os }}
@@ -197,9 +226,11 @@ jobs:
         run: bash scripts/validate_runner_packages.sh
 
   build:
-    name: "Build · miatoll · ${{ inputs.fox_build_type }} · Android ${{ inputs.android_variant }} · ${{ inputs.runner_os }}"
-    needs: runner-compatibility
-    if: needs.runner-compatibility.result == 'success' && inputs.execution_mode != 'package_preflight'
+    name: >-
+      Build · miatoll · ${{ inputs.fox_build_type }} · Android ${{ inputs.android_variant }} ·
+      ${{ inputs.runner_os }}
+    needs: [quality, runner-compatibility]
+    if: needs.quality.result == 'success' && needs.runner-compatibility.result == 'success' && inputs.execution_mode != 'package_preflight'
     runs-on: ${{ inputs.runner_os }}
     timeout-minutes: 360
     permissions:
@@ -428,6 +459,7 @@ jobs:
             echo "- **Build target:** ${target_summary}"
             echo "- **Recovery SELinux:** ${ANDROID_VARIANT} (${selinux_summary}); runtime requires on-device validation."
             echo "- **Timezone:** Asia/Dhaka (UTC+06:00)"
+            echo "- **Last build phase:** ${BUILD_PHASE:-not started} (${BUILD_PHASE_STATUS:-unknown})"
             echo
             echo '```text'
             df -hT || true

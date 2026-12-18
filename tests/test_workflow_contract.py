@@ -14,6 +14,37 @@ class WorkflowContractTests(unittest.TestCase):
     def setUp(self) -> None:
         self.workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
 
+    def test_quality_job_runs_security_and_style_checks_before_build(self) -> None:
+        quality = self.workflow.split("  quality:\n", 1)[1].split(
+            "\n  runner-compatibility:", 1
+        )[0]
+        build = self.workflow.split("  build:\n", 1)[1].split("\n  publish:", 1)[0]
+
+        self.assertIn("requirements-dev.txt", quality)
+        self.assertIn("scripts/validate_project.sh", quality)
+        self.assertIn("scripts/validate_docs.sh", quality)
+        docs_script = (REPOSITORY_ROOT / "scripts/validate_docs.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("prettier@3.6.2", docs_script)
+        self.assertIn("markdownlint-cli2@0.18.1", docs_script)
+        self.assertIn("@kjanat/actionlint@1.17.1", docs_script)
+        requirements = (REPOSITORY_ROOT / "requirements-dev.txt").read_text()
+        self.assertIn("shellcheck-py==0.12.0.1", requirements)
+        self.assertIn("ruff==0.17.8", requirements)
+        self.assertIn("bandit==1.9.2", requirements)
+        self.assertIn("mypy==1.20.2", requirements)
+        project_script = (REPOSITORY_ROOT / "scripts/validate_project.sh").read_text()
+        self.assertIn("mypy scripts", project_script)
+        self.assertIn(
+            "shellcheck --external-sources --severity=style scripts/*.sh",
+            project_script,
+        )
+        self.assertIn("needs: [quality, runner-compatibility]", build)
+        self.assertIn("${BUILD_PHASE:-not started}", self.workflow)
+        self.assertIn("${BUILD_PHASE_STATUS:-unknown}", self.workflow)
+        self.assertIn("Last build phase:", self.workflow)
+
     def test_workflow_is_manual_and_defaults_to_ubuntu_24_04(self) -> None:
         self.assertRegex(self.workflow, re.compile(r"(?m)^on:\n  workflow_dispatch:"))
         self.assertIn("default: ubuntu-24.04", self.workflow)
@@ -23,6 +54,10 @@ class WorkflowContractTests(unittest.TestCase):
             "      send_telegram:", 1
         )[0]
         self.assertIn("default: false", publish_input)
+        telegram_input = self.workflow.split("      send_telegram:\n", 1)[1].split(
+            "      telegram_destination:", 1
+        )[0]
+        self.assertIn("default: false", telegram_input)
         self.assertIn("inputs.execution_mode != 'package_preflight'", self.workflow)
         self.assertIn("- ubuntu-22.04", self.workflow)
         self.assertIn("- ubuntu-latest", self.workflow)
@@ -41,8 +76,9 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("- ubuntu-22.04", compatibility)
         self.assertIn("- ubuntu-24.04", compatibility)
         self.assertIn("continue-on-error: true", latest)
-        self.assertIn("needs: runner-compatibility", build)
-        self.assertIn("if: needs.runner-compatibility.result == 'success'", build)
+        self.assertIn("needs: [quality, runner-compatibility]", build)
+        self.assertIn("needs.quality.result == 'success'", build)
+        self.assertIn("needs.runner-compatibility.result == 'success'", build)
         self.assertIn("if: inputs.execution_mode == 'full_build'", build)
         self.assertIn("runner_setup", self.workflow)
 
@@ -56,9 +92,10 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("- package_preflight", self.workflow)
         self.assertIn("- runner_setup", self.workflow)
         self.assertIn(
-            "if: needs.runner-compatibility.result == 'success' && inputs.execution_mode != 'package_preflight'",
+            "needs.quality.result == 'success' && needs.runner-compatibility.result == 'success'",
             self.workflow,
         )
+        self.assertIn("inputs.execution_mode != 'package_preflight'", self.workflow)
         self.assertIn("if: inputs.execution_mode == 'full_build'", build)
         self.assertIn("if: always() && steps.setup.outputs.swap_file != ''", build)
         self.assertIn("inputs.execution_mode == 'full_build'", publisher)

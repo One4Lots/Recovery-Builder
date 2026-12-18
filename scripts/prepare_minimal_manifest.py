@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import argparse
 import sys
-import xml.etree.ElementTree as ET
+
+# This module writes a generated manifest; it does not parse external XML.
+import xml.etree.ElementTree as ET  # nosec B405
 from pathlib import Path
 
 TRIM_PROJECT_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -61,6 +63,15 @@ REQUIRED_SOURCE_PATHS: tuple[str, ...] = (
     "prebuilts/tools-lineage",
     "prebuilts/fox-rust",
 )
+REQUIRED_SOURCE_FILES = frozenset(
+    {
+        "build/envsetup.sh",
+        "system/sepolicy/private/twrp.te",
+        "system/tools/mkbootimg/unpack_bootimg.py",
+        "vendor/twrp/config/common.mk",
+        "external/avb/test/data/testkey_rsa4096.pem",
+    }
+)
 
 
 def _validate_profile() -> None:
@@ -106,6 +117,10 @@ def write_local_manifest(destination: Path) -> None:
 
     ET.indent(manifest, space="  ")
     destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.is_symlink():
+        raise ValueError(
+            f"Refusing to overwrite a symlinked local manifest: {destination}"
+        )
     ET.ElementTree(manifest).write(
         destination,
         encoding="utf-8",
@@ -115,20 +130,44 @@ def write_local_manifest(destination: Path) -> None:
         output.write(b"\n")
 
 
+def _has_symlink_component(source_root: Path, relative_path: str) -> bool:
+    """Check every source-tree component so parent symlinks cannot bypass guards."""
+    if source_root.is_symlink():
+        return True
+    current = source_root
+    for component in Path(relative_path).parts:
+        current /= component
+        if current.is_symlink():
+            return True
+    return False
+
+
 def inspect_source_tree(source_root: Path) -> tuple[list[str], list[str]]:
     """Return required paths missing and trim candidates that survived sync."""
-    missing = [
-        path for path in REQUIRED_SOURCE_PATHS if not (source_root / path).exists()
+    missing = []
+    for path in REQUIRED_SOURCE_PATHS:
+        candidate = source_root / path
+        if _has_symlink_component(source_root, path):
+            missing.append(path)
+        elif path in REQUIRED_SOURCE_FILES:
+            if not candidate.is_file():
+                missing.append(path)
+        elif not candidate.is_dir():
+            missing.append(path)
+
+    remaining = [
+        path
+        for path in TRIM_PROJECT_PATHS
+        if _has_symlink_component(source_root, path) or (source_root / path).exists()
     ]
-    remaining = [path for path in TRIM_PROJECT_PATHS if (source_root / path).exists()]
     return missing, remaining
 
 
 def verify_source_tree(source_root: Path) -> bool:
     """Fail closed if a required project is missing or a trim target survived."""
-    if not source_root.is_dir():
+    if not source_root.is_dir() or source_root.is_symlink():
         print(
-            f"::error::Synced source directory is missing: {source_root}",
+            f"::error::Synced source directory is missing or unsafe: {source_root}",
             file=sys.stderr,
         )
         return False
@@ -136,7 +175,7 @@ def verify_source_tree(source_root: Path) -> bool:
     missing, remaining = inspect_source_tree(source_root)
     if missing:
         print(
-            "::error::Manifest is missing required miatoll build paths: "
+            "::error::Manifest has missing, unsafe, or wrong-type miatoll build paths: "
             + " ".join(missing),
             file=sys.stderr,
         )
@@ -171,15 +210,21 @@ def main(argv: list[str] | None = None) -> int:
     verify_parser.add_argument("path", type=Path)
     arguments = parser.parse_args(argv)
 
-    if arguments.action == "write":
-        write_local_manifest(arguments.path)
+    try:
+        if arguments.action == "write":
+            write_local_manifest(arguments.path)
+            print(
+                f"Wrote {arguments.path} with "
+                f"{len(TRIM_PROJECT_PATHS)} optional project removals."
+            )
+            return 0
+        return 0 if verify_source_tree(arguments.path) else 1
+    except (OSError, ValueError) as exc:
         print(
-            f"Wrote {arguments.path} with "
-            f"{len(TRIM_PROJECT_PATHS)} optional project removals."
+            f"::error::Could not {arguments.action} minimal manifest: {exc}",
+            file=sys.stderr,
         )
-        return 0
-
-    return 0 if verify_source_tree(arguments.path) else 1
+        return 1
 
 
 if __name__ == "__main__":

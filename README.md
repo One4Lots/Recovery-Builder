@@ -1,70 +1,75 @@
-# 🦊 OrangeFox Recovery Builder
+# OrangeFox Recovery Builder for Xiaomi miatoll
 
-**Xiaomi miatoll · OrangeFox `fox_16.0` · Android 16 (`bp2a`)**
+A manually dispatched GitHub Actions project that syncs OrangeFox `fox_16.0`, builds the Android 16 (`bp2a`) recovery
+image for Xiaomi miatoll, and verifies the build before packaging. The workflow is designed to fail early on source,
+identity, policy, package, or artifact mismatches. External repository availability, upstream changes, hosted-runner
+capacity, and a successful device boot cannot be guaranteed.
 
-[![Build workflow][workflow-badge]][workflow-link]
-[![Android 16](https://img.shields.io/badge/Android-16%20%2F%20bp2a-3DDC84?logo=android&logoColor=white)](https://source.android.com/)
-[![Device](https://img.shields.io/badge/device-miatoll-FF6900?logo=xiaomi&logoColor=white)](https://github.com/One4Lots/device_xiaomi_miatoll)
-![Recovery target](https://img.shields.io/badge/target-recoveryimage-8250DF)
+## Safety and release defaults
 
-A manually dispatched GitHub Actions workflow that checks versioned Ubuntu runners, syncs OrangeFox, builds the miatoll
-recovery image, and verifies the compiled identity and release bundle. The verified bundle is retained as an internal
-workflow artifact; publishing a public GitHub Release is separately opt-in. Telegram delivery is controlled by its own
-input and may be skipped when credentials are unavailable.
+- The target is miatoll's dedicated **128 MiB recovery partition**. The build requests `adbd recoveryimage`, never
+  `bootimage`, and rejects an image larger than **134,217,728 bytes**.
+- `publish_release` and `send_telegram` both default to **false**. Public release publication and Telegram delivery
+  require explicit opt-in at dispatch.
+- The default run builds Android `eng` and reports OrangeFox `Unofficial`; those are separate classifications.
+- SELinux checks validate build artifacts, not device runtime behavior. No release claims on-device SELinux enforcement.
 
-> 🛡️ **Partition safety comes first.** miatoll has a dedicated **128 MiB recovery partition**. The builder runs
-> `adbd recoveryimage`—never `bootimage`—and rejects an image larger than **134,217,728 bytes**.
+Before flashing, verify the exact device model, read device-specific installation instructions, keep a known-good
+recovery path and full backup, and check the published checksum. The recovery image is for the recovery partition, not
+`boot`.
 
-## 🚀 Run a build
+## Run a workflow
 
-1. Enable GitHub Actions. To publish a release, allow the workflow token to write repository contents.
-2. Open **Actions → OrangeFox Recovery · Xiaomi miatoll → Run workflow**.
-3. Choose the Android lunch variant, OrangeFox runtime type, manifest branch, and execution mode.
-4. Enable `publish_release` only when the verified build should become a public GitHub Release.
-5. Review `send_telegram` and its destination before dispatching. Missing Telegram secrets skip delivery; they do not
-   block a build or release.
-6. Inspect the retained workflow artifact for build-only runs. Before flashing a published release, verify its
-   `MD5SUMS.txt` and the exact device/model instructions.
+1. Open **Actions → OrangeFox Recovery · Xiaomi miatoll → Run workflow**.
+2. Choose the runner, Android variant, OrangeFox type, manifest branch, and execution mode.
+3. Leave `publish_release` and `send_telegram` disabled for a verification-only run.
+4. Review the job summary and retained artifact. Public publishing and Telegram are separate, opt-in jobs.
 
-The workflow runs only on `workflow_dispatch`; it does not build on pushes, pull requests, or a schedule. The miatoll
-device tree is fixed to
-[`One4Lots/device_xiaomi_miatoll`](https://github.com/One4Lots/device_xiaomi_miatoll/tree/fox_16.0) branch `fox_16.0`.
-`sync_branch` selects the OrangeFox manifest branch only.
+The workflow runs on `workflow_dispatch` only. It does not start an Android build on pushes, pull requests, or a
+schedule. The miatoll device tree is fixed to [`One4Lots/device_xiaomi_miatoll`](https://github.com/One4Lots/device_xiaomi_miatoll/tree/fox_16.0)
+branch `fox_16.0`; `sync_branch` selects the OrangeFox manifest branch only.
 
-## 🎛️ Dispatch inputs
+### Dispatch inputs
 
-| Input                  | Choices / default                                             | Meaning                                                                                                           |
-| ---------------------- | ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| `runner_os`            | `ubuntu-24.04` **(default)**, `ubuntu-22.04`, `ubuntu-latest` | Selected runner for a full build or setup smoke test. Versioned runner images must pass the compatibility matrix. |
-| `android_variant`      | `eng` **(default)**, `userdebug`, `user`                      | Android lunch variant. This is separate from OrangeFox's runtime classification.                                  |
-| `fox_build_type`       | `unofficial` **(default)**, `beta`, `stable`                  | Expected OrangeFox type, checked against the built recovery and installer ZIP.                                    |
-| `sync_branch`          | `fox_16.0`                                                    | OrangeFox manifest branch.                                                                                        |
-| `clean_build`          | `false`                                                       | If true, removes only `out/` (including restored ccache); synced source remains.                                  |
-| `execution_mode`       | `full_build` **(default)**                                    | Choose `full_build`, `package_preflight`, or `runner_setup`.                                                      |
-| `publish_release`      | `false`                                                       | Publish the verified full-build bundle as a public GitHub Release.                                                |
-| `send_telegram`        | `true`                                                        | Attempt one ZIP document post after a successful full build. Missing secrets skip it.                             |
-| `telegram_destination` | `personal` **(default)**, `channel`                           | Selects which chat-ID secret to use.                                                                              |
+| Input                  | Default        | Purpose                                                               |
+| ---------------------- | -------------- | --------------------------------------------------------------------- |
+| `runner_os`            | `ubuntu-24.04` | Use Ubuntu 22.04 or 24.04; `ubuntu-latest` is an informational probe. |
+| `android_variant`      | `eng`          | Android lunch variant: `eng`, `userdebug`, or `user`.                 |
+| `fox_build_type`       | `unofficial`   | OrangeFox runtime type: `stable`, `beta`, or `unofficial`.            |
+| `sync_branch`          | `fox_16.0`     | OrangeFox manifest branch.                                            |
+| `clean_build`          | `false`        | Remove only `out/`; the synced source tree is retained.               |
+| `execution_mode`       | `full_build`   | Choose `full_build`, `package_preflight`, or `runner_setup`.          |
+| `publish_release`      | `false`        | Publish a verified public GitHub Release.                             |
+| `send_telegram`        | `false`        | Send one successful-build ZIP post. Explicit opt-in only.             |
+| `telegram_destination` | `personal`     | Select the personal or channel destination secret.                    |
 
-### 🧪 Ubuntu compatibility checks
+### Execution modes and gates
 
-Every dispatch runs shell checks, the offline regression suite, and a simulated APT package-resolution check on **Ubuntu
-22.04 and 24.04**. A separate `ubuntu-latest` probe records the moving alias and is non-blocking. The APT checks install
-nothing. The full build is held until both versioned images pass.
+Every dispatch runs a repository-quality job and a compatibility matrix. The quality job installs pinned ShellCheck,
+Ruff, Mypy, and Bandit tools in an isolated Python environment, checks shell syntax and the offline regression suite,
+and applies Python style, type, and security checks. Documentation uses pinned Prettier and Markdownlint; Actionlint
+validates the workflow and its embedded shell. Ubuntu 22.04 and 24.04 run tests and a non-installing APT
+package-resolution check. A separate `ubuntu-latest` probe is informational and non-blocking. The full build waits for
+the quality job and both versioned Ubuntu checks to pass.
+These gates are useful preflight checks, not a full Android build on every Ubuntu image.
 
-- `full_build` performs runner setup, source sync, compilation, and bundle verification. The internal artifact is retained
-  even when release publication is disabled; `publish_release` and `send_telegram` independently control public posting.
-- `package_preflight` performs non-destructive tests and package-resolution checks without cleaning the runner or
-  changing swap.
-- `runner_setup` performs destructive hosted-runner cleanup, dependency installation, and 30 GiB swap setup, then
-  attempts safe cleanup. It does not sync or compile sources, publish a release, or send a ZIP.
+- **`full_build`** performs runner setup, source checks, compilation, and artifact verification. It retains an internal
+  workflow artifact even when public release and Telegram delivery are disabled.
+- **`package_preflight`** runs tests and package-resolution checks without installing Android runner dependencies,
+  changing swap, syncing Android sources, or compiling. The separate quality job uses an ephemeral Python environment for
+  its pinned tools.
+- **`runner_setup`** performs destructive cleanup of a GitHub-hosted runner, installs dependencies, and configures
+  temporary swap, then attempts safe cleanup. It does not sync or compile Android sources.
 
-The compatibility gate verifies package resolution and offline tests; it is **not** a complete Android build on every
-Ubuntu image. A hosted build, GitHub Release, and live Telegram delivery still need to be observed in actual Actions
-runs.
+A full build has a six-hour job timeout. Build phases record start/completion, elapsed duration, and the active failure
+phase in `build.log` and the Actions summary. The pinned recovery-source contract is checked before the full manifest
+sync and compile; compiled runtime identity is checked immediately after compilation. These gates reduce avoidable late
+failures but cannot eliminate failures caused by upstream source changes, network outages, resource limits, or Android
+build behavior.
 
-## 🛠️ Build and device guardrails
+## Build and early-failure checks
 
-The build target is fixed to:
+The target is fixed to `twrp_miatoll-bp2a-{eng,userdebug,user}` and the Make invocation is equivalent to:
 
 ```bash
 mka -j"$(nproc --all)" \
@@ -74,144 +79,103 @@ mka -j"$(nproc --all)" \
   adbd recoveryimage
 ```
 
-Android lunch variants are `twrp_miatoll-bp2a-eng`, `twrp_miatoll-bp2a-userdebug`, and `twrp_miatoll-bp2a-user`.
-OrangeFox type (`Stable`, `Beta`, or `Unofficial`) is selected separately from that Android variant. The selected type
-and fixed `FOX_VARIANT=FBEv2` are passed as explicit Make command-line assignments with the two build targets; the
-compiled recovery and installer ZIP are then audited against the selected values.
+After manifest initialization and creation of the optional-project trim manifest, the workflow syncs the pinned
+`bootable/recovery` project first. It checks that the recovery module compiles `twrp.cpp`, installs to the audited runtime
+path, includes `orangefox.mk`, and contains the expected identity-property and branch wiring. The project commit is
+recorded. The remaining manifest is then synced, and the workflow refuses to compile if the recovery project changed
+from the preflighted commit. This catches source-contract problems before the expensive Android build.
 
-After sync, the workflow attaches the `bootable/recovery` worktree to a local branch named for the selected manifest
-branch without moving its pinned commit, then passes that label explicitly as `OF_CURRENT_BRANCH` to Make. The identity
-audit reads `recovery/root/system/bin/recovery`, the `recovery` module compiled from `bootable/recovery/twrp.cpp`; it
-does not inspect `recovery/root/system/bin/twrp`, which is the separate `orscmd` command wrapper. The audit confirms the
-selected branch is compiled instead of `(no branch)`. The separate `ro.build.fox_codebase` date/commit validation
-remains unchanged. Before compilation, the workflow validates the miatoll
-board settings, the FBEv2 kernel payloads (`Image.gz`, `dtbo`, and raw `dtb`), the selected product/device, and the source
-trim policy. It also aligns the device tree's `ro.adb.secure` setting with the selected Android variant (`0` for `eng`,
-`1` for `user`/`userdebug`), preventing Android 16 from rejecting conflicting property assignments late in the build.
-The original and adjusted property-file hashes and the applied value are recorded in
-`device-tree-property-adjustment.json`. After compilation, it checks the installer ZIP and recovery image, then audits
-OrangeFox's compiled runtime properties, full release version, FBEv2 variant, selected type, device codename, codebase
-property, and recovery branch. It also configures and audits SELinux behavior by Android variant:
+The full source sync has bounded retries and is followed by checks for required and excluded projects, device-tree
+configuration, FBEv2 kernel payloads, product/lunch selection, and variant-specific settings. The build audits the
+compiled executable at `recovery/root/system/bin/recovery`; the separate `recovery/root/system/bin/twrp` file is an
+`orscmd` command wrapper, not the recovery runtime. Runtime identity, installer metadata, SELinux policy, final image
+command line, image size, and checksums are verified before packaging.
 
-| Android variant     | Recovery policy declarations                              | Recovery boot argument           | Expected mode |
-| ------------------- | --------------------------------------------------------- | -------------------------------- | ------------- |
-| `user`              | No permissive-domain declarations                         | No permissive override           | Enforcing     |
-| `eng` / `userdebug` | Seven TWRP recovery domains guarded by `userdebug_or_eng` | `androidboot.selinux=permissive` | Permissive    |
+### SELinux and device properties
 
-Before compilation, the SELinux preflight verifies the pinned TWRP policy block, checks the prebuilt kernel's embedded
-SELinux/command-line configuration, and scans the prebuilt DTB/DTBO for static mode overrides. After compilation, the
-workflow inspects the compiled recovery policy and unpacks the final recovery image to check its command line. For
-`eng`/`userdebug`, the compiled policy must contain exactly the seven reviewed domains—no missing or additional
-permissive domains. Both reports and their hashes are retained in the internal build bundle and checked before
-publication.
+The workflow configures and audits recovery SELinux behavior by Android variant:
 
-These are build-artifact checks, **not on-device runtime validation**. The actual Android init/kernel interpretation and
-enforcement remain unconfirmed until a device boots the image. For a `user` image, check `getenforce` reports
-`Enforcing`, `/sys/fs/selinux/enforce` contains `1`, and `/proc/cmdline` has no permissive SELinux override. For
-`eng`/`userdebug`, verify the intended permissive boot argument and `Permissive` mode. Do not describe enforcement as
-confirmed until these checks have been performed on-device.
+| Android variant    | Recovery policy                                                                                       | Recovery boot argument           | Expected mode |
+| ------------------ | ----------------------------------------------------------------------------------------------------- | -------------------------------- | ------------- |
+| `user`             | No permissive recovery-domain declarations                                                            | No permissive override           | Enforcing     |
+| `eng`, `userdebug` | Exactly `recovery`, `init`, `logd`, `adbd`, `fastbootd`, and `ueventd`, guarded by `userdebug_or_eng` | `androidboot.selinux=permissive` | Permissive    |
 
-The release version/type are derived from those checked build outputs—not guessed from a prefix or manifest branch.
+The pre-build checks inspect the source policy, kernel SELinux support and command line, and DTB/DTBO mode overrides.
+The post-build checks inspect the compiled policy and unpack the recovery image to validate its command line. These are
+**build-artifact checks only**. Actual init/kernel interpretation and enforcement require booting a device and remain
+unverified. For a `user` build, verify `getenforce`, `/sys/fs/selinux/enforce`, and `/proc/cmdline` on-device before
+claiming runtime enforcement.
 
-| Property                      | Required value                                     |
-| ----------------------------- | -------------------------------------------------- |
-| Platform                      | Qualcomm SM7125 / `atoll`                          |
-| Android release configuration | `bp2a` (Android 16)                                |
-| Partition layout              | Dynamic; A-only; recovery-as-boot disabled         |
-| Recovery partition            | Dedicated 128 MiB (`134217728` bytes)              |
-| Kernel payload                | Gzip `Image.gz`, Android DTBO image, raw FDT `dtb` |
-| Build target                  | `adbd recoveryimage`; no `bootimage`               |
+The device tree's `ro.adb.secure` is aligned to the selected Android variant (`0` for `eng`, `1` for `userdebug` and
+`user`) to avoid conflicting property assignments. The original and adjusted values and file hashes are recorded in
+`device-tree-property-adjustment.json`.
 
-> ⚠️ Confirm your exact device model, follow device-specific installation instructions, keep a known-good recovery path
-> and full backup, and verify the published checksum before flashing. The recovery image is for the recovery
-> partition—not `boot`.
+## Source sync and provenance
 
-## 📥 Source sync and provenance
+The workflow initializes the [OrangeFox manifest](https://gitlab.com/OrangeFox/Manifest.git) with shallow history and
+uses a local manifest to omit optional projects unrelated to miatoll recovery. The trim manifest is written before sync;
+required source paths are checked afterward. No incomplete or unexpected source tree is compiled.
 
-The build initializes the [OrangeFox manifest](https://gitlab.com/OrangeFox/Manifest.git) with shallow history, writes a
-local trim manifest before sync, and uses branch-only project sync without tags or clone bundles. Sync concurrency is
-capped and transient failures receive bounded retries. An incomplete or unexpected source tree is never compiled.
+The aggressive trim profile removes only optional entries:
 
-The fixed **aggressive** profile omits projects unrelated to the miatoll recovery target:
+- Reference device trees: `device/xiaomi/mondrian`, `device/xiaomi/sm84xx-common`
+- Optional web and remote-storage projects: `external/ttyd`, `external/libwebsockets`, `external/libuv`,
+  `external/json-c`, `external/rclone`
+- Optional toolchains: `prebuilts/fox-go`, `prebuilts/fox-ndk`, `external/fox-cargo`
 
-- **Other device trees:** `device/xiaomi/mondrian`, `device/xiaomi/sm84xx-common`
-- **Optional web/remote-storage stack:** `external/ttyd`, `external/libwebsockets`, `external/libuv`, `external/json-c`,
-  `external/rclone`
-- **Optional toolchains:** `prebuilts/fox-go`, `prebuilts/fox-ndk`, `external/fox-cargo`
+Required projects, including `external/foxcli`, `external/rust/android-crates-io`, and `prebuilts/fox-rust`, are retained
+and verified after sync. The resolved project revisions, build identity, device-tree property report, SELinux reports,
+runner information, and artifact digests are recorded for provenance.
 
-Removals are optional so a valid manifest branch does not fail merely because an unrelated project is absent. Required
-sources—including `external/foxcli`, `external/rust/android-crates-io`, and `prebuilts/fox-rust`—are retained and
-checked after sync. `source-manifest.xml` records pinned project revisions; `ci-trim-manifest.xml` records the exact
-applied trim policy; and `build-metadata.json` records device, OrangeFox, runner, build, and artifact provenance.
+## Artifacts and publication
 
-## 📦 Artifacts and GitHub Release
+The internal Actions artifact retains the installer ZIP, recovery image, `MD5SUMS.txt`, `SHA256SUMS.txt`,
+`build-metadata.json`, `source-manifest.xml`, `ci-trim-manifest.xml`, device-tree and SELinux reports, and
+`release-notes.md`. Artifacts are retained for seven days without additional compression.
 
-The build job has read-only repository permissions. A separate publisher job receives `contents: write` only after
-bundle upload. It verifies the full release tag, ZIP integrity, checksums, metadata, XML manifests, the recovery-only
-target, and the partition-size limit. Existing tags are never overwritten. The publisher creates a draft, checks the
-exact public asset list, and publishes only after verification.
-
-Release tags use the full reported OrangeFox version, `miatoll`, the Asia/Dhaka build-start date, and the selected type,
-for example `OFox-R12.0_1-miatoll-20261217-unofficial`. There is no run/attempt suffix. If that tag already exists,
-publication fails closed rather than replacing it. `Stable` releases are marked latest; `Beta` and `Unofficial` releases
-are published as prereleases.
-
-The **public GitHub Release contains exactly three assets**:
+The publisher runs only after a successful full build and only when `publish_release` is explicitly enabled. It validates
+the full version/type, metadata, bounded UTF-8 XML manifests (DTD/entity declarations are rejected), checksums,
+recovery-only target, and partition-size limit. Existing tags are never overwritten. A public release contains exactly
+three assets:
 
 1. The flashable OrangeFox installer ZIP.
 2. The dedicated-partition recovery image.
 3. `MD5SUMS.txt`, covering both binaries.
 
-The Actions artifact bundle also retains `SHA256SUMS.txt`, `build-metadata.json`, both manifest XML files,
-`device-tree-property-adjustment.json`, `selinux-configuration.json`, `selinux-audit.json`, and `release-notes.md` for
-internal verification and provenance. Those files are **not** attached to the public release.
-Artifacts have **7-day retention** and **compression level 0**; setup/build diagnostics are uploaded separately on
-failure.
+Release tags use the full OrangeFox version, `miatoll`, the Dhaka build-start date, and selected type, for example
+`OFox-R12.0_1-miatoll-20261217-unofficial`. `Stable` is marked latest; `Beta` and `Unofficial` are prereleases. If a tag
+already exists, publication fails rather than replacing it.
 
-## 📣 Optional Telegram ZIP post
+## Optional Telegram delivery
 
-The Telegram job runs only after a successful full build and can send **one document post with the ZIP attached**. It
-does not send start, failure, or separate status messages. The caption contains only: device, variant, OrangeFox
-version, codebase version, build time, ZIP size, date, and ZIP MD5. Delivery is best-effort and is independent of
-release publication.
+Telegram is disabled by default and runs only after a successful full build when `send_telegram` is explicitly enabled.
+It sends one ZIP document post, not start/failure messages. Missing credentials or upload failures do not fail the Android
+build or release.
 
-Add these repository secrets under **Settings → Secrets and variables → Actions**:
+Configure these repository Actions secrets only if delivery is wanted:
 
-- `TELEGRAM_BOT_TOKEN` — bot token.
-- `TELEGRAM_PERSONAL_CHAT_ID` — numeric personal or group chat ID.
-- `TELEGRAM_CHANNEL_ID` — channel ID or `@channel` username.
-- `TELEGRAM_API_ID` and `TELEGRAM_API_HASH` — required only when the ZIP is larger than 50 MiB and the local Bot API
-  server is needed.
+- `TELEGRAM_BOT_TOKEN`
+- `TELEGRAM_PERSONAL_CHAT_ID`
+- `TELEGRAM_CHANNEL_ID`
+- `TELEGRAM_API_ID` and `TELEGRAM_API_HASH` for ZIPs larger than 50 MiB
 
-For ZIPs up to 50 MiB, the workflow uses Telegram's cloud Bot API. For larger ZIPs, it builds the official local
-Telegram Bot API server from a pinned source commit, releases the cloud session before startup, serves the upload over
-loopback using a local file URI, and releases the temporary local session before shutdown. Large uploads require the API
-ID/hash secrets and are limited to **2,000,000,000 bytes**. Switching a bot to the local server temporarily affects
-cloud-API availability; Telegram documents a 10-minute cloud API restriction after logout. Missing or invalid
-credentials, unsupported size, or a failed upload are reported without printing bot tokens or chat IDs; they do not fail
-the Android build or release.
+Up to 50 MiB, uploads use Telegram's cloud Bot API. Larger ZIPs use the pinned local Bot API server, require the API
+ID/hash, and are limited to 2,000,000,000 bytes. Switching to the local server temporarily affects cloud API access; the
+workflow logs the migration and cleanup outcome without printing credentials.
 
-## 💽 Runner cleanup, storage, and swap
+## Runner cleanup, storage, and cache
 
-`scripts/setup_runner.sh` is restricted to GitHub-hosted Actions runners and exits before cleanup on other environments.
-It removes unused hosted-runner SDKs, toolchains, caches, optional services, and explicitly classified packages while
-preserving GitHub Actions runtimes, Java, Node, system Python, Git, GitHub CLI, and Android build requirements. It stops
-optional services and verifies they are inactive before deleting their data. It never runs `apt autoremove`.
+Destructive setup is restricted to GitHub-hosted Actions runners. It removes explicitly classified unused packages and
+payloads, preserves Android build requirements and Actions runtimes, and never runs `apt autoremove`. The runner-provided
+`/swapfile` is deactivated and verified inactive before removal. Setup requires at least **31 GiB** of free space before
+allocating a fixed **30 GiB** temporary swapfile; it does not silently reduce the allocation. Swap is removed only after
+`/proc/swaps` confirms it is inactive.
 
-The shared required-package list is also used by the non-installing Ubuntu compatibility probe. Setup logs resolved
-image information and measured storage before/after cleanup and dependency installation.
+`clean_build=true` removes only `out/`, including restored ccache; synced source remains. The miatoll `fox_16.0` ccache
+is capped at 10 GiB under writable `out/ccache/`. Hosted-runner storage varies, so measured free space and cache status
+are reported but do not guarantee that a large sync and compile will fit.
 
-The runner-provided `/swapfile` is checked against `/proc/swaps`, disabled with `swapoff` if active, verified inactive,
-and only then removed. If it cannot be safely removed, setup stops without blindly changing ownership or file
-attributes. A unique additional **30 GiB** swapfile is allocated with `fallocate` and a `dd` fallback. At least **31 GiB
-of exact free bytes** is required before allocation, including a 1 GiB margin; the requested size is never silently
-reduced. Temporary swap is removed only after `/proc/swaps` confirms it is inactive.
-
-Build timestamps use Asia/Dhaka time (`UTC+06:00`). The miatoll `fox_16.0` ccache is capped at 10 GiB and stored below
-writable `out/`, where Android's build sandbox can update it without weakening source-tree protections. The workflow
-reports measured disk headroom, but a warning does not guarantee a large sync and compile will fit.
-
-## 🗂️ Repository layout
+## Repository layout
 
 ```text
 .
@@ -219,6 +183,7 @@ reports measured disk headroom, but a warning does not guarantee a large sync an
 ├── scripts/
 │   ├── align_miatoll_system_properties.py
 │   ├── audit_miatoll_selinux.py
+│   ├── build_artifacts.py
 │   ├── build_telegram_bot_api.sh
 │   ├── configure_miatoll_selinux.py
 │   ├── extract_orangefox_properties.py
@@ -228,13 +193,16 @@ reports measured disk headroom, but a warning does not guarantee a large sync an
 │   ├── setup_runner.sh
 │   ├── swap_utils.sh
 │   ├── sync_and_build.sh
+│   ├── validate_docs.sh
+│   ├── validate_project.sh
 │   ├── validate_runner_packages.sh
-│   └── verify_release_bundle.py
+│   ├── verify_release_bundle.py
+│   └── xml_safety.py
 ├── tests/
+│   ├── test_audit_miatoll_selinux.py
 │   ├── test_build_environment.py
 │   ├── test_build_release_notes.py
 │   ├── test_extract_orangefox_properties.py
-│   ├── test_audit_miatoll_selinux.py
 │   ├── test_miatoll_selinux.py
 │   ├── test_miatoll_system_properties.py
 │   ├── test_minimal_manifest.py
@@ -242,46 +210,50 @@ reports measured disk headroom, but a warning does not guarantee a large sync an
 │   ├── test_runner_cleanup.py
 │   ├── test_swap_utils.py
 │   ├── test_verify_release_bundle.py
-│   └── test_workflow_contract.py
+│   ├── test_workflow_contract.py
+│   └── test_xml_safety.py
+├── pyproject.toml
+├── requirements-dev.txt
 ├── .gitignore
 └── README.md
 ```
 
-## ✅ Local checks
+## Local validation
 
-Run safe, offline tests before changing runner, build, or release logic:
+The production build and destructive runner setup are not required to run the project checks. Use an isolated Python
+environment for the pinned Python development tools, then run both validation scripts:
 
 ```bash
-for script in scripts/*.sh; do bash -n "$script"; done
-python3 -B -m unittest discover -s tests -v
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --requirement requirements-dev.txt
+bash scripts/validate_project.sh
+bash scripts/validate_docs.sh
 ```
 
-These checks do not run destructive runner setup, allocate swap, contact Telegram, sync Android sources, compile
-OrangeFox, or publish a release. Large-file Telegram migration and delivery, the hosted build, and release publication
-still require validation in GitHub Actions.
+`validate_project.sh` checks shell syntax and ShellCheck, runs the standard-library `unittest` suite, checks Ruff
+style/formatting and Mypy types, and runs Bandit on Python scripts. `validate_docs.sh` checks Markdown with pinned
+Prettier/Markdownlint tools and the workflow with Prettier/Actionlint; npm may download the tools on first use. Neither
+script allocates swap, cleans a runner, syncs Android sources, compiles,
+publishes a release, or contacts Telegram. Compatibility gates also test package resolution; they do not replace a full
+hosted Android build or on-device validation.
 
-## 🩺 Troubleshooting
+## Troubleshooting
 
-| Symptom                                          | What to inspect                                                                                                                                                     |
-| ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Ubuntu 22.04/24.04 compatibility gate fails      | Review APT simulation output and the shared package list in `scripts/runner_cleanup_utils.sh`. The full build is held until both versioned images pass.             |
-| `ubuntu-latest` probe fails                      | Check the resolved image. The moving-alias probe is informational; versioned Ubuntu runners are the required gate.                                                  |
-| Swap cleanup cannot remove `/swapfile`           | Inspect the active-swap check, `swapoff` result, and `stat`/`lsattr` diagnostics. Setup refuses to unlink active or unexpected paths.                               |
-| 30 GiB swap cannot be allocated                  | Check exact free space on the selected filesystem. At least 31 GiB is required; setup does not shrink the allocation.                                               |
-| Sync fails or a required source path is missing  | Review bounded `repo sync` retries and the trim manifest. Missing required paths or surviving trim targets stop the build.                                          |
-| Android 16 reports a duplicate `ro.adb.secure`   | Check `device-tree-property-adjustment.json`. The pre-build script aligns the explicit device-tree value with the selected `eng`/`userdebug`/`user` default.        |
-| Device-tree or runtime identity validation fails | Confirm the `fox_16.0` miatoll branch and FBEv2 LFS payloads. The selected OrangeFox type/version must match both the compiled recovery and installer ZIP.          |
-| ccache reports `Read-only file system`           | Keep `CCACHE_DIR` below writable `OUT_DIR`; this workflow stores it under `out/ccache/`.                                                                            |
-| `ENOSPC` during sync/build                       | Compare `df` snapshots. Hosted storage varies; a dedicated SSD-backed self-hosted runner may be needed, but destructive cleanup intentionally refuses to run there. |
-| Release publication is denied                    | Check repository/organization Actions permissions and allow the publisher job's `GITHUB_TOKEN` to write contents.                                                   |
-| A release tag already exists                     | The workflow refuses to overwrite it. Choose another build date/version or resolve the existing release deliberately; no run-ID suffix is added automatically.      |
-| Telegram delivery is skipped                     | Check `send_telegram`, the selected destination secret, and (for ZIPs over 50 MiB) API ID/hash. The build and release can succeed without Telegram.                 |
-| A large ZIP fails after `logOut`                 | Review the local Bot API build/start logs and credentials. The bot may be unable to use the cloud API for 10 minutes after logout.                                  |
-| Recovery image exceeds 128 MiB                   | The image is rejected. Do not bypass the guard or flash it to `boot`.                                                                                               |
+| Symptom                                          | What to inspect                                                                                                                     |
+| ------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------- |
+| Quality job fails                                | Review the tests, ShellCheck, Ruff, Mypy, or Bandit output; run `bash scripts/validate_project.sh` locally.                         |
+| Ubuntu compatibility gate fails                  | Review simulated APT resolution and `scripts/runner_cleanup_utils.sh`; the full build is held.                                      |
+| Early recovery-source preflight fails            | Check the manifest branch's `bootable/recovery/Android.mk`, `twrp.cpp`, and `orangefox.mk` wiring. No full sync or compile follows. |
+| Full sync reports missing required paths         | Review `ci-trim-manifest.xml` and the required source list in `scripts/prepare_minimal_manifest.py`.                                |
+| Device-tree identity or payload validation fails | Confirm the `fox_16.0` miatoll branch and FBEv2 `Image.gz`, DTBO, and raw DTB payloads.                                             |
+| `ro.adb.secure` is rejected                      | Inspect `device-tree-property-adjustment.json` for the selected Android variant and source-file hashes.                             |
+| `ENOSPC` during source sync or compilation       | Review the build log's filesystem snapshots. Hosted storage varies; a suitable SSD-backed runner may be needed.                     |
+| Recovery image exceeds 128 MiB                   | The artifact is rejected. Do not bypass the guard or flash it to `boot`.                                                            |
+| Release publication is denied                    | Check Actions permissions and allow the publisher job's `GITHUB_TOKEN` to write repository contents.                                |
+| A release tag already exists                     | The workflow fails closed; it does not overwrite the existing tag or append a run ID.                                               |
+| Telegram delivery is skipped or fails            | Check the opt-in input and required destination/API secrets; build and release verification remain independent.                     |
 
 ---
 
-**Build responsibly.** Verify the device, release notes, and MD5 checksum before installation.
-
-[workflow-badge]: https://github.com/One4Lots/Recovery-Builder/actions/workflows/build-orangefox.yml/badge.svg
-[workflow-link]: https://github.com/One4Lots/Recovery-Builder/actions/workflows/build-orangefox.yml
+**Build responsibly.** Verify device compatibility, installation instructions, and checksums before flashing.

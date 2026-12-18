@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import gzip
 import hashlib
 import json
@@ -13,6 +14,7 @@ import re
 import stat
 import sys
 import tempfile
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +24,17 @@ SELINUX_MODES = {
     "userdebug": "permissive",
     "user": "enforcing",
 }
+# The compiled debug policy is limited to this reviewed six-domain allowlist.
 PERMISSIVE_RECOVERY_DOMAINS = (
+    "recovery",
+    "init",
+    "logd",
+    "adbd",
+    "fastbootd",
+    "ueventd",
+)
+# Upstream may declare postinstall permissive; it is deliberately excluded below.
+UPSTREAM_PERMISSIVE_RECOVERY_DOMAINS = (
     "recovery",
     "init",
     "logd",
@@ -99,9 +111,13 @@ def _atomic_write(path: Path, value: bytes) -> None:
             os.unlink(temporary_name)
 
 
-def _make_policy_blocks(newline: str) -> tuple[str, str]:
-    unwrapped = "".join(
-        f"  permissive {domain};{newline}" for domain in PERMISSIVE_RECOVERY_DOMAINS
+def _make_policy_blocks(newline: str) -> tuple[tuple[str, ...], str]:
+    unwrapped_variants = tuple(
+        "".join(f"  permissive {domain};{newline}" for domain in domains)
+        for domains in (
+            PERMISSIVE_RECOVERY_DOMAINS,
+            UPSTREAM_PERMISSIVE_RECOVERY_DOMAINS,
+        )
     )
     wrapped = (
         f"  userdebug_or_eng(`{newline}"
@@ -111,11 +127,11 @@ def _make_policy_blocks(newline: str) -> tuple[str, str]:
         )
         + f"  '){newline}"
     )
-    return unwrapped, wrapped
+    return unwrapped_variants, wrapped
 
 
 def _verify_twrp_policy(text: str, newline: str) -> None:
-    _unwrapped, wrapped = _make_policy_blocks(newline)
+    _unwrapped_variants, wrapped = _make_policy_blocks(newline)
     if text.count(wrapped) != 1:
         raise SelinuxConfigurationError(
             "TWRP recovery permissive domains are not inside exactly one userdebug_or_eng guard"
@@ -141,13 +157,22 @@ def _verify_twrp_policy(text: str, newline: str) -> None:
 
 def _configure_twrp_policy(text: str) -> tuple[str, bool]:
     newline = _line_ending(text)
-    unwrapped, wrapped = _make_policy_blocks(newline)
-    unwrapped_count = text.count(unwrapped)
+    unwrapped_variants, wrapped = _make_policy_blocks(newline)
+    unwrapped_counts = [text.count(block) for block in unwrapped_variants]
     wrapped_count = text.count(wrapped)
-    if unwrapped_count == 1 and wrapped_count == 0:
-        updated = text.replace(unwrapped, wrapped, 1)
+    matching_source_blocks = [
+        block
+        for block, count in zip(unwrapped_variants, unwrapped_counts, strict=True)
+        if count == 1
+    ]
+    if (
+        len(matching_source_blocks) == 1
+        and all(count <= 1 for count in unwrapped_counts)
+        and wrapped_count == 0
+    ):
+        updated = text.replace(matching_source_blocks[0], wrapped, 1)
         changed = True
-    elif unwrapped_count == 0 and wrapped_count == 1:
+    elif not any(unwrapped_counts) and wrapped_count == 1:
         updated = text
         changed = False
     else:
@@ -302,7 +327,7 @@ def _parse_kernel_config(image_gz: Path) -> tuple[dict[str, str], bytes, bytes]:
         )
     try:
         image = gzip.decompress(raw)
-    except (EOFError, OSError) as exc:
+    except (EOFError, OSError, zlib.error) as exc:
         raise SelinuxConfigurationError(
             "could not decompress the prebuilt kernel image"
         ) from exc
@@ -319,7 +344,7 @@ def _parse_kernel_config(image_gz: Path) -> tuple[dict[str, str], bytes, bytes]:
     try:
         config_bytes = gzip.decompress(compressed_config)
         config_text = config_bytes.decode("utf-8")
-    except (EOFError, OSError, UnicodeDecodeError) as exc:
+    except (EOFError, OSError, UnicodeDecodeError, zlib.error) as exc:
         raise SelinuxConfigurationError(
             "prebuilt kernel IKCONFIG is malformed or not UTF-8"
         ) from exc
@@ -535,12 +560,10 @@ def configure_miatoll_selinux(
                 _atomic_write(path, updated)
                 written.append(path)
         _atomic_write(report_path, report_bytes)
-    except OSError:
+    except (OSError, SelinuxConfigurationError):
         for path in reversed(written):
-            try:
+            with contextlib.suppress(OSError, SelinuxConfigurationError):
                 _atomic_write(path, original_files[path])
-            except OSError:
-                pass
         raise
     return report
 
@@ -574,6 +597,7 @@ def main(argv: list[str] | None = None) -> int:
         OSError,
         UnicodeError,
         gzip.BadGzipFile,
+        zlib.error,
         SelinuxConfigurationError,
         ValueError,
     ) as exc:

@@ -9,12 +9,11 @@ import json
 import re
 import shlex
 import sys
-import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
 MAX_RECOVERY_IMAGE_BYTES = 134_217_728
 SAFE_FILENAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
@@ -27,27 +26,35 @@ ANDROID_VARIANT_ADB_SECURE_DEFAULTS = {"eng": "0", "userdebug": "1", "user": "1"
 CODEBASE_PATTERN = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} \([0-9a-f]{7,40}\)\Z")
 BRANCH_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}\Z")
 BUILD_TIME_PATTERN = re.compile(
-    r"[0-9]{2}:[0-9]{2} (?:AM|PM) UTC[+-][0-9]{2}:[0-9]{2} \(Asia/Dhaka\)\Z"
+    r"(?:0[1-9]|1[0-2]):[0-5][0-9] (?:AM|PM) UTC\+06:00 \(Asia/Dhaka\)\Z"
 )
 SELINUX_CONFIGURATION_REPORT = "selinux-configuration.json"
 SELINUX_AUDIT_REPORT = "selinux-audit.json"
-if __package__:
+if TYPE_CHECKING:
+    from scripts.configure_miatoll_selinux import (
+        PERMISSIVE_RECOVERY_DOMAINS,
+        SELINUX_MODES,
+    )
+    from scripts.xml_safety import SafeXmlError, parse_xml_file
+elif __package__:
     from .configure_miatoll_selinux import (
         PERMISSIVE_RECOVERY_DOMAINS,
         SELINUX_MODES,
     )
+    from .xml_safety import SafeXmlError, parse_xml_file
 else:
     from configure_miatoll_selinux import (
         PERMISSIVE_RECOVERY_DOMAINS,
         SELINUX_MODES,
     )
+    from xml_safety import SafeXmlError, parse_xml_file
 
 
 class BundleValidationError(ValueError):
     """The candidate release bundle does not satisfy a publication invariant."""
 
 
-def fail(message: str) -> None:
+def fail(message: str) -> NoReturn:
     raise BundleValidationError(message)
 
 
@@ -109,9 +116,9 @@ def parse_checksum_file(
 
 def require_manifest(path: Path) -> None:
     try:
-        root = ET.parse(path).getroot()
-    except (ET.ParseError, OSError) as exc:
-        fail(f"Invalid XML in {path.name}: {type(exc).__name__}")
+        root = parse_xml_file(path)
+    except SafeXmlError as exc:
+        fail(f"Invalid XML in {path.name}: {exc}")
     if root.tag != "manifest":
         fail(f"{path.name} must have a <manifest> root element.")
 
@@ -334,6 +341,10 @@ def verify_miatoll_selinux_reports(
         fail("SELinux configuration report has no valid policy-change flag.")
     for field in ("source_sha256", "built_sha256"):
         _require_sha256(configured_policy.get(field), f"TWRP policy {field}")
+    if configured_policy["changed"] != (
+        configured_policy["source_sha256"] != configured_policy["built_sha256"]
+    ):
+        fail("TWRP policy change flag disagrees with its source and built hashes.")
 
     configured_kernel_cmdline = configuration.get("kernel_cmdline")
     if not isinstance(configured_kernel_cmdline, dict):
@@ -358,6 +369,11 @@ def verify_miatoll_selinux_reports(
         )
     for field in ("source_sha256", "built_sha256"):
         _require_sha256(configured_kernel_cmdline.get(field), f"BoardConfig.mk {field}")
+    if configured_kernel_cmdline["changed"] != (
+        configured_kernel_cmdline["source_sha256"]
+        != configured_kernel_cmdline["built_sha256"]
+    ):
+        fail("BoardConfig.mk change flag disagrees with its source and built hashes.")
 
     kernel = configuration.get("prebuilt_kernel")
     boot_assets = configuration.get("prebuilt_boot_assets")
@@ -686,8 +702,12 @@ def verify_release_bundle(
         "user",
     }:
         fail("Build metadata contains an unsupported Android lunch variant.")
+    if build.get("android_release_config") != "bp2a":
+        fail("Build metadata Android release configuration must be bp2a.")
     if build.get("lunch_target") != f"twrp_miatoll-bp2a-{android_variant}":
         fail("Build metadata lunch target does not match the miatoll bp2a variant.")
+    if build.get("timezone") != "Asia/Dhaka":
+        fail("Build metadata timezone must be Asia/Dhaka.")
     verify_device_tree_property_report(directory, tree, android_variant)
     selinux_mode = verify_miatoll_selinux_reports(
         directory, selinux, build, tree, image_path
@@ -743,10 +763,20 @@ def verify_release_bundle(
         fail(
             "OrangeFox recovery worktree branch must match the selected manifest branch."
         )
-    if orangefox.get("reported_type_property") != "ro.orangefox.type":
-        fail(
-            "Build metadata does not identify the audited OrangeFox runtime type property."
-        )
+    if build.get("base") != manifest_branch:
+        fail("Build metadata base branch does not match the OrangeFox manifest branch.")
+    if tree.get("branch") != "fox_16.0":
+        fail("Build metadata device-tree branch must be fox_16.0.")
+    for field, expected_property in (
+        ("reported_type_property", "ro.orangefox.type"),
+        ("reported_variant_property", "ro.orangefox.variant"),
+        ("reported_version_property", "ro.orangefox.release.version"),
+    ):
+        if orangefox.get(field) != expected_property:
+            fail(
+                f"Build metadata does not identify the audited OrangeFox property "
+                f"{expected_property}."
+            )
 
     if not all(
         isinstance(runner.get(field), str) and runner[field]
@@ -783,6 +813,8 @@ def verify_release_bundle(
     if set(artifact_records) != {zip_path.name, image_path.name}:
         fail("Build metadata artifact names do not match the ZIP and recovery image.")
 
+    if orangefox.get("pinned_source_manifest") != "source-manifest.xml":
+        fail("Build metadata identifies an unexpected pinned source manifest.")
     require_manifest(source_manifest_path)
     require_manifest(trim_manifest_path)
     source_digest = sha256_file(source_manifest_path)
@@ -792,9 +824,11 @@ def verify_release_bundle(
     trim_metadata = orangefox.get("manifest_trim")
     if (
         not isinstance(trim_metadata, dict)
+        or trim_metadata.get("profile") != "aggressive"
+        or trim_metadata.get("local_manifest") != "ci-trim-manifest.xml"
         or trim_metadata.get("local_manifest_sha256") != trim_digest
     ):
-        fail("Trim manifest SHA-256 does not match build metadata.")
+        fail("Trim-manifest profile or SHA-256 does not match build metadata.")
 
     expected_names = {zip_path.name, image_path.name}
     md5_records = parse_checksum_file(md5_sums_path, expected_names, 32)
@@ -842,8 +876,8 @@ def main(argv: list[str] | None = None) -> int:
         verify_release_bundle(
             arguments.bundle, arguments.release_tag, arguments.expected_build_type
         )
-    except BundleValidationError as exc:
-        print(f"::error::{exc}", file=sys.stderr)
+    except (BundleValidationError, OSError) as exc:
+        print(f"::error::Could not verify release bundle: {exc}", file=sys.stderr)
         return 1
     return 0
 

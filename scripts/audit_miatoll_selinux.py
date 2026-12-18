@@ -9,13 +9,23 @@ import json
 import os
 import re
 import shlex
-import subprocess
+
+# Subprocesses use fixed argument arrays, no shell, and explicit timeouts.
+import subprocess  # nosec B404
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-if __package__:
+if TYPE_CHECKING:
+    from scripts.configure_miatoll_selinux import (
+        ANDROID_VARIANTS,
+        PERMISSIVE_RECOVERY_DOMAINS,
+        SELINUX_MODES,
+        SelinuxConfigurationError,
+        sha256_bytes,
+    )
+elif __package__:
     from .configure_miatoll_selinux import (
         ANDROID_VARIANTS,
         PERMISSIVE_RECOVERY_DOMAINS,
@@ -116,13 +126,14 @@ def _verify_command_line(command_line: str, android_variant: str, label: str) ->
 
 def _extract_boot_image_command_line(
     unpack_bootimg: Path, recovery_image: Path
-) -> tuple[str, int, str]:
+) -> tuple[str, int]:
     _require_regular(unpack_bootimg, "pinned unpack_bootimg.py")
     _require_regular(recovery_image, "built recovery image")
     with tempfile.TemporaryDirectory(prefix="miatoll-selinux-unpack-") as temporary:
         output_dir = Path(temporary) / "unpacked"
         try:
-            result = subprocess.run(
+            # The invoked Python script and output paths are validated above.
+            result = subprocess.run(  # nosec B603
                 [
                     sys.executable,
                     str(unpack_bootimg),
@@ -179,7 +190,7 @@ def _extract_boot_image_command_line(
     extra = info.get("additional command line args", "")
     if extra:
         command_line = f"{command_line} {extra}".strip()
-    return command_line, 2, result.stdout
+    return command_line, 2
 
 
 def _verify_configuration_report(
@@ -227,11 +238,10 @@ def _verify_configuration_report(
             "TWRP permissive domains are not reported as variant-guarded"
         )
 
-    for key, path in (("sha256", kernel_image),):
-        if kernel.get(key) != sha256_file(path):
-            raise SelinuxAuditError(
-                "prebuilt kernel changed after SELinux configuration preflight"
-            )
+    if kernel.get("sha256") != sha256_file(kernel_image):
+        raise SelinuxAuditError(
+            "prebuilt kernel changed after SELinux configuration preflight"
+        )
     for name, path in (("dtb", dtb), ("dtbo", dtbo)):
         asset = boot_assets.get(name)
         if not isinstance(asset, dict) or asset.get("sha256") != sha256_file(path):
@@ -267,7 +277,8 @@ def _permissive_domains(sepolicy_analyze: Path, policy_binary: Path) -> list[str
     _require_regular(sepolicy_analyze, "sepolicy-analyze")
     _require_regular(policy_binary, "compiled recovery SELinux policy")
     try:
-        result = subprocess.run(
+        # The analyzer and policy are validated regular files; no shell is used.
+        result = subprocess.run(  # nosec B603
             [str(sepolicy_analyze), str(policy_binary), "permissive"],
             check=False,
             capture_output=True,
@@ -322,8 +333,8 @@ def audit_miatoll_selinux(
         android_variant,
         "evaluated BOARD_KERNEL_CMDLINE",
     )
-    image_command_line, header_version, _unpack_output = (
-        _extract_boot_image_command_line(unpack_bootimg, recovery_image)
+    image_command_line, header_version = _extract_boot_image_command_line(
+        unpack_bootimg, recovery_image
     )
     _verify_command_line(
         image_command_line, android_variant, "built recovery-image command line"

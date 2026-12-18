@@ -34,7 +34,6 @@ TWRP_POLICY_SOURCE = (
     "  permissive logd;\n"
     "  permissive adbd;\n"
     "  permissive fastbootd;\n"
-    "  permissive postinstall;\n"
     "  permissive ueventd;\n"
     "')\n"
 )

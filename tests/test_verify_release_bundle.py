@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import tempfile
 import unittest
 import zipfile
+from contextlib import redirect_stderr
 from pathlib import Path
+from unittest.mock import patch
 
 from scripts.configure_miatoll_selinux import PERMISSIVE_RECOVERY_DOMAINS, SELINUX_MODES
 from scripts.verify_release_bundle import (
     BundleValidationError,
+    main,
     verify_release_bundle,
 )
 
@@ -223,12 +227,20 @@ def make_bundle(directory: Path) -> tuple[Path, Path]:
             "codebase": "2026-12-11 (39d5a53)",
             "recovery_worktree_branch": "fox_16.0",
             "reported_type_property": "ro.orangefox.type",
+            "reported_variant_property": "ro.orangefox.variant",
+            "reported_version_property": "ro.orangefox.release.version",
             "manifest_branch": "fox_16.0",
             "manifest_commit": "b" * 40,
+            "pinned_source_manifest": "source-manifest.xml",
             "pinned_source_manifest_sha256": digest(source_manifest, "sha256"),
-            "manifest_trim": {"local_manifest_sha256": digest(trim_manifest, "sha256")},
+            "manifest_trim": {
+                "profile": "aggressive",
+                "local_manifest": "ci-trim-manifest.xml",
+                "local_manifest_sha256": digest(trim_manifest, "sha256"),
+            },
         },
         "device_tree": {
+            "branch": "fox_16.0",
             "commit": "a" * 40,
             "property_adjustment_report": property_report_path.name,
             "property_adjustment_report_sha256": digest(property_report_path, "sha256"),
@@ -242,6 +254,7 @@ def make_bundle(directory: Path) -> tuple[Path, Path]:
             "device_validation": "not_performed",
         },
         "build": {
+            "base": "fox_16.0",
             "targets": ["adbd", "recoveryimage"],
             "android_build_variant": "eng",
             "fox_build_type": "Unofficial",
@@ -252,6 +265,7 @@ def make_bundle(directory: Path) -> tuple[Path, Path]:
             "build_date_iso": "2026-12-17",
             "build_time": "09:42 PM UTC+06:00 (Asia/Dhaka)",
             "android_release_config": "bp2a",
+            "timezone": "Asia/Dhaka",
         },
         "runner": {
             "requested_image": "ubuntu-24.04",
@@ -281,6 +295,20 @@ def make_bundle(directory: Path) -> tuple[Path, Path]:
 
 
 class ReleaseBundleTests(unittest.TestCase):
+    def test_cli_reports_operating_system_errors_without_a_traceback(self) -> None:
+        stderr = io.StringIO()
+        with (
+            patch(
+                "scripts.verify_release_bundle.verify_release_bundle",
+                side_effect=OSError("injected storage failure"),
+            ),
+            redirect_stderr(stderr),
+        ):
+            self.assertEqual(main(["bundle", RELEASE_TAG]), 1)
+
+        self.assertIn("injected storage failure", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+
     def test_accepts_only_zip_image_and_one_md5_file_as_public_assets(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             directory = Path(temporary_directory)
@@ -391,7 +419,7 @@ class ReleaseBundleTests(unittest.TestCase):
             audit_path = directory / "selinux-audit.json"
             audit = json.loads(audit_path.read_text(encoding="utf-8"))
             audit["recovery_policy"]["permissive_domains"] = sorted(
-                set(PERMISSIVE_RECOVERY_DOMAINS) - {"postinstall"}
+                set(PERMISSIVE_RECOVERY_DOMAINS) - {"fastbootd"}
             )
             audit_path.write_text(json.dumps(audit), encoding="utf-8")
             metadata_path = directory / "build-metadata.json"
@@ -512,6 +540,83 @@ class ReleaseBundleTests(unittest.TestCase):
                 BundleValidationError, "worktree branch must match"
             ):
                 verify_release_bundle(directory, RELEASE_TAG)
+
+    def test_rejects_inconsistent_provenance_configuration_metadata(self) -> None:
+        cases = (
+            ("build", "android_release_config", "aosp", "release configuration"),
+            ("build", "timezone", "UTC", "timezone"),
+            (
+                "build",
+                "build_time",
+                "09:42 PM UTC+00:00 (Asia/Dhaka)",
+                "build time",
+            ),
+            ("build", "base", "other-branch", "base branch"),
+            ("device_tree", "branch", "other-branch", "device-tree branch"),
+            (
+                "orangefox",
+                "reported_version_property",
+                "ro.orangefox.version",
+                "audited OrangeFox property",
+            ),
+        )
+        for section, key, value, error in cases:
+            with (
+                self.subTest(section=section, key=key),
+                tempfile.TemporaryDirectory() as temporary_directory,
+            ):
+                directory = Path(temporary_directory)
+                make_bundle(directory)
+                metadata_path = directory / "build-metadata.json"
+                metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                metadata[section][key] = value
+                metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+
+                with self.assertRaisesRegex(BundleValidationError, error):
+                    verify_release_bundle(directory, RELEASE_TAG)
+
+    def test_rejects_selinux_change_flags_that_disagree_with_report_hashes(
+        self,
+    ) -> None:
+        cases = (
+            ("recovery_policy", "TWRP policy change flag"),
+            ("kernel_cmdline", "BoardConfig.mk change flag"),
+        )
+        for section, error in cases:
+            with (
+                self.subTest(section=section),
+                tempfile.TemporaryDirectory() as temporary_directory,
+            ):
+                directory = Path(temporary_directory)
+                make_bundle(directory)
+                configuration_path = directory / "selinux-configuration.json"
+                configuration = json.loads(
+                    configuration_path.read_text(encoding="utf-8")
+                )
+                configuration[section]["changed"] = False
+                configuration_path.write_text(
+                    json.dumps(configuration), encoding="utf-8"
+                )
+
+                audit_path = directory / "selinux-audit.json"
+                audit = json.loads(audit_path.read_text(encoding="utf-8"))
+                audit["configuration_report_sha256"] = digest(
+                    configuration_path, "sha256"
+                )
+                audit_path.write_text(json.dumps(audit), encoding="utf-8")
+
+                metadata_path = directory / "build-metadata.json"
+                metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                metadata["selinux"]["configuration_report_sha256"] = digest(
+                    configuration_path, "sha256"
+                )
+                metadata["selinux"]["audit_report_sha256"] = digest(
+                    audit_path, "sha256"
+                )
+                metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+
+                with self.assertRaisesRegex(BundleValidationError, error):
+                    verify_release_bundle(directory, RELEASE_TAG)
 
     def test_rejects_a_bootimage_or_extra_build_target(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:

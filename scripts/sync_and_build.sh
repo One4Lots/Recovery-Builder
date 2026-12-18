@@ -12,7 +12,18 @@ log() {
   printf '%s\n' "$line" | tee -a "${BUILD_LOG}"
 }
 
+record_phase_failure() {
+  local now elapsed
+  [[ -n "${CURRENT_PHASE:-}" ]] || return 0
+  now="$(date +%s)"
+  elapsed=$((now - CURRENT_PHASE_STARTED_AT))
+  ((elapsed >= 0)) || elapsed=0
+  log "Build phase '${CURRENT_PHASE}' failed after $(format_duration "$elapsed")." >&2
+  write_phase_state failed "$(format_duration "$elapsed")"
+}
+
 fail() {
+  record_phase_failure || true
   log "ERROR: $*" >&2
   exit 1
 }
@@ -22,6 +33,7 @@ on_error() {
   local line="${BASH_LINENO[0]:-unknown}"
   local command="${BASH_COMMAND:-unknown command}"
   trap - ERR
+  record_phase_failure || true
   printf '\n[%s] ERROR: command failed (exit=%s, line=%s): %s\n' \
     "$(date '+%Y-%m-%d %H:%M:%S UTC%:z (Asia/Dhaka)')" "$status" "$line" "$command" \
     | tee -a "${BUILD_LOG}" >&2 || true
@@ -63,16 +75,6 @@ validate_branch() {
     || fail "${label} is not a valid Git branch name: ${branch}"
 }
 
-safe_component() {
-  /usr/bin/python3 - "$1" <<'PY'
-import re
-import sys
-value = re.sub(r"[^A-Za-z0-9._-]+", "-", sys.argv[1])
-value = re.sub(r"\.{2,}", "-", value).strip("-._")
-print(value[:64])
-PY
-}
-
 format_duration() {
   local seconds="$1"
   local hours minutes remainder
@@ -97,6 +99,8 @@ OUT_DIR="${BUILD_ROOT}/out"
 TMP_DIR="${BUILD_ROOT}/tmp"
 ARTIFACT_DIR="${WORKSPACE}/artifacts"
 BUILD_LOG="${WORKSPACE}/build.log"
+CURRENT_PHASE=''
+CURRENT_PHASE_STARTED_AT=0
 DEVICE_CODENAME="${DEVICE_CODENAME:-miatoll}"
 DEVICE_TREE_REPO="${DEVICE_TREE_REPO:-https://github.com/One4Lots/device_xiaomi_miatoll.git}"
 DEVICE_TREE_BRANCH="${DEVICE_TREE_BRANCH:-fox_16.0}"
@@ -205,8 +209,51 @@ log "ccache: ${CCACHE_DIR} (maximum ${CCACHE_MAXSIZE})"
 log "Runner image: ${RUNNER_OS_INPUT:-unknown} → ${ImageOS:-unknown} ${ImageVersion:-unknown} (${RUNNER_ARCH:-unknown})"
 log "Run: ${RUN_URL:-local build}"
 
+write_phase_state() {
+  local state="$1"
+  local duration="${2:-}"
+  if [[ -n "${GITHUB_ENV:-}" ]]; then
+    printf 'BUILD_PHASE=%s\nBUILD_PHASE_STATUS=%s\n' \
+      "$CURRENT_PHASE" "$state" >> "$GITHUB_ENV"
+  fi
+  if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+    if [[ -n "$duration" ]]; then
+      # shellcheck disable=SC2016 # Markdown code ticks must remain literal.
+      printf -- '- **Build phase:** `%s` — %s (%s).\n' \
+        "$CURRENT_PHASE" "$state" "$duration" >> "$GITHUB_STEP_SUMMARY"
+    else
+      # shellcheck disable=SC2016 # Markdown code ticks must remain literal.
+      printf -- '- **Build phase:** `%s` — %s.\n' \
+        "$CURRENT_PHASE" "$state" >> "$GITHUB_STEP_SUMMARY"
+    fi
+  fi
+}
+
 section() {
-  log "========== $* =========="
+  local now elapsed
+  now="$(date +%s)"
+  if [[ -n "$CURRENT_PHASE" ]]; then
+    elapsed=$((now - CURRENT_PHASE_STARTED_AT))
+    ((elapsed >= 0)) || elapsed=0
+    log "Completed build phase '${CURRENT_PHASE}' in $(format_duration "$elapsed")."
+    write_phase_state completed "$(format_duration "$elapsed")"
+  fi
+  CURRENT_PHASE="$*"
+  CURRENT_PHASE_STARTED_AT="$now"
+  log "========== ${CURRENT_PHASE} =========="
+  write_phase_state started
+}
+
+finish_current_phase() {
+  local now elapsed
+  [[ -n "$CURRENT_PHASE" ]] || return 0
+  now="$(date +%s)"
+  elapsed=$((now - CURRENT_PHASE_STARTED_AT))
+  ((elapsed >= 0)) || elapsed=0
+  log "Completed build phase '${CURRENT_PHASE}' in $(format_duration "$elapsed")."
+  write_phase_state completed "$(format_duration "$elapsed")"
+  CURRENT_PHASE=''
+  CURRENT_PHASE_STARTED_AT=0
 }
 
 section 'Configure ccache'
@@ -245,6 +292,35 @@ run_logged cat "$TRIM_MANIFEST_PATH"
 TRIM_MANIFEST_SHA256="$(sha256sum "$TRIM_MANIFEST_PATH" | awk '{print $1}')"
 cp -- "$TRIM_MANIFEST_PATH" "$ARTIFACT_DIR/ci-trim-manifest.xml"
 
+section 'Preflight pinned OrangeFox recovery source before the full manifest sync'
+RECOVERY_SOURCE_PATH="$SRC_DIR/bootable/recovery"
+RECOVERY_SYNC_OK=false
+for attempt in 1 2 3; do
+  recovery_sync_args=(-j1 -c --no-clone-bundle --no-tags --fail-fast)
+  if ((attempt >= 2)); then
+    recovery_sync_args+=(--force-sync)
+  fi
+  log "Pinned recovery-project sync attempt ${attempt}/3"
+  if run_logged repo sync "${recovery_sync_args[@]}" bootable/recovery; then
+    RECOVERY_SYNC_OK=true
+    break
+  fi
+  if ((attempt < 3)); then
+    log "Recovery-project sync attempt ${attempt} failed; retrying after $((attempt * 15)) seconds."
+    sleep "$((attempt * 15))"
+  fi
+done
+[[ "$RECOVERY_SYNC_OK" == true ]] \
+  || fail 'Could not sync the pinned bootable/recovery project for early validation.'
+[[ "$(git -C "$RECOVERY_SOURCE_PATH" rev-parse --is-inside-work-tree 2>/dev/null)" == true ]] \
+  || fail 'The preflight bootable/recovery project is not a Git worktree.'
+RECOVERY_PREFLIGHT_COMMIT="$(git -C "$RECOVERY_SOURCE_PATH" rev-parse HEAD)"
+[[ "$RECOVERY_PREFLIGHT_COMMIT" =~ ^[0-9a-f]{40}$ ]] \
+  || fail 'Could not resolve the preflight OrangeFox recovery commit.'
+run_logged /usr/bin/python3 -B "$WORKSPACE/scripts/extract_orangefox_properties.py" \
+  --source-only "$SRC_DIR"
+log "Preflighted OrangeFox recovery identity wiring at ${RECOVERY_PREFLIGHT_COMMIT}."
+
 section 'Shallow-sync the trimmed manifest with bounded retries'
 CPU_COUNT="$(nproc --all)"
 REPO_JOBS="${REPO_SYNC_JOBS:-$CPU_COUNT}"
@@ -276,15 +352,16 @@ run_logged python3 -B "$WORKSPACE/scripts/prepare_minimal_manifest.py" \
   verify "$SRC_DIR"
 
 section 'Attach the OrangeFox recovery source to the selected manifest branch'
-RECOVERY_SOURCE_PATH="$SRC_DIR/bootable/recovery"
 [[ "$(git -C "$RECOVERY_SOURCE_PATH" rev-parse --is-inside-work-tree 2>/dev/null)" == true ]] \
   || fail 'The synced bootable/recovery project is not a Git worktree.'
-if [[ -n "$(git -C "$RECOVERY_SOURCE_PATH" status --porcelain --untracked-files=no)" ]]; then
-  fail 'The synced bootable/recovery project has tracked changes; refusing to relabel its branch.'
+if [[ -n "$(git -C "$RECOVERY_SOURCE_PATH" status --porcelain --untracked-files=all)" ]]; then
+  fail 'The synced bootable/recovery project has tracked or untracked changes; refusing to relabel its branch.'
 fi
 RECOVERY_SOURCE_COMMIT="$(git -C "$RECOVERY_SOURCE_PATH" rev-parse HEAD)"
 [[ "$RECOVERY_SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]] \
   || fail 'Could not resolve the synced bootable/recovery commit.'
+[[ "$RECOVERY_SOURCE_COMMIT" == "$RECOVERY_PREFLIGHT_COMMIT" ]] \
+  || fail 'The full sync changed bootable/recovery after its identity preflight; refusing to compile an unaudited revision.'
 run_logged git -C "$RECOVERY_SOURCE_PATH" switch --force-create "$SYNC_BRANCH" "$RECOVERY_SOURCE_COMMIT"
 ACTUAL_RECOVERY_SOURCE_BRANCH="$(git -C "$RECOVERY_SOURCE_PATH" branch --show-current)"
 ACTUAL_RECOVERY_SOURCE_COMMIT="$(git -C "$RECOVERY_SOURCE_PATH" rev-parse HEAD)"
@@ -363,10 +440,12 @@ for payload in Image.gz dtbo dtb; do
   fi
   log "FBEv2 prebuilt ${payload}: ${payload_bytes} bytes"
 done
-IMAGE_GZ_MAGIC="$(od -An -tx1 -N4 "$KERNEL_DIR/Image.gz" | tr -d ' \n')"
+IMAGE_GZ_MAGIC="$(od -An -tx1 -N3 "$KERNEL_DIR/Image.gz" | tr -d ' \n')"
 DTB_MAGIC="$(od -An -tx1 -N4 "$KERNEL_DIR/dtb" | tr -d ' \n')"
 DTBO_MAGIC="$(od -An -tx1 -N4 "$KERNEL_DIR/dtbo" | tr -d ' \n')"
-[[ "$IMAGE_GZ_MAGIC" == '1f8b0800' ]] || fail 'prebuilt/fbev2/Image.gz is not a gzip-compressed kernel image.'
+# RFC 1952 permits gzip flags in byte four; validate the 3-byte signature here,
+# then fully decompress and inspect the kernel IKCONFIG in the SELinux preflight.
+[[ "$IMAGE_GZ_MAGIC" == '1f8b08' ]] || fail 'prebuilt/fbev2/Image.gz is not a gzip-compressed kernel image.'
 [[ "$DTB_MAGIC" == 'd00dfeed' ]] || fail 'prebuilt/fbev2/dtb does not have the raw FDT/DTB magic.'
 [[ "$DTBO_MAGIC" == 'd7b7ab1e' ]] || fail 'prebuilt/fbev2/dtbo does not have the Android DTBO image magic.'
 log 'Verified split FBEv2 payload: Image.gz + Android DTBO + raw DTB blob named "dtb" (passed directly via --dtb).'
@@ -652,11 +731,6 @@ RUN_URL="${RUN_URL:-}"
 if [[ -z "$RUN_URL" && -n "${GITHUB_REPOSITORY:-}" && -n "${GITHUB_RUN_ID:-}" ]]; then
   RUN_URL="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
 fi
-if [[ -n "$RUN_URL" ]]; then
-  WORKFLOW_RUN_MARKDOWN="[Open run](${RUN_URL})"
-else
-  WORKFLOW_RUN_MARKDOWN='Local build'
-fi
 SOURCE_MANIFEST_SHA256="$(sha256sum "$SOURCE_MANIFEST" | awk '{print $1}')"
 
 export META_DEVICE_CODENAME="$DEVICE_CODENAME"
@@ -695,10 +769,12 @@ export META_ZIP_NAME="$ZIP_NAME"
 export META_ZIP_MD5="$ZIP_MD5"
 export META_ZIP_SHA256="$ZIP_SHA256"
 export META_ZIP_SIZE_BYTES="$ZIP_SIZE_BYTES"
+export META_ZIP_SIZE_HUMAN="$ZIP_SIZE_HUMAN"
 export META_IMAGE_NAME="$IMAGE_NAME"
 export META_IMAGE_MD5="$IMAGE_MD5"
 export META_IMAGE_SHA256="$IMAGE_SHA256"
 export META_IMAGE_SIZE_BYTES="$IMAGE_SIZE_BYTES"
+export META_IMAGE_SIZE_HUMAN="$IMAGE_SIZE_HUMAN"
 export META_TIMEZONE='Asia/Dhaka'
 export META_RUNNER_LABEL="${RUNNER_OS_INPUT:-unknown}"
 export META_IMAGE_OS="${ImageOS:-unknown}"
@@ -706,162 +782,12 @@ export META_IMAGE_VERSION="${ImageVersion:-unknown}"
 export META_RUNNER_ARCH="${RUNNER_ARCH:-unknown}"
 export META_RUNNER_IMAGE="${META_RUNNER_LABEL} → ${META_IMAGE_OS} ${META_IMAGE_VERSION} (${META_RUNNER_ARCH})"
 
-/usr/bin/python3 - "$ARTIFACT_DIR/build-metadata.json" <<'PY'
-import json
-import os
-import sys
-from pathlib import Path
+run_logged /usr/bin/python3 -B "$WORKSPACE/scripts/build_artifacts.py" \
+  "$ARTIFACT_DIR"
 
-metadata = {
-    "device": {
-        "codename": os.environ["META_DEVICE_CODENAME"],
-        "platform": "Qualcomm SM7125 (atoll)",
-        "partition_layout": {
-            "dynamic_partitions": True,
-            "slot_layout": "A-only",
-            "boot_partition_bytes": 134217728,
-            "recovery_partition_bytes": 134217728,
-            "recovery_as_boot": False,
-        },
-    },
-    "orangefox": {
-        "version": os.environ["META_ORANGEFOX_VERSION"],
-        "type": os.environ["META_FOX_BUILD_TYPE"],
-        "variant": os.environ["META_FOX_VARIANT"],
-        "codebase": os.environ["META_FOX_CODEBASE"],
-        "recovery_worktree_branch": os.environ["META_RECOVERY_WORKTREE_BRANCH"],
-        "reported_type_property": "ro.orangefox.type",
-        "reported_variant_property": "ro.orangefox.variant",
-        "reported_version_property": "ro.orangefox.release.version",
-        "manifest_url": os.environ["META_MANIFEST_URL"],
-        "manifest_branch": os.environ["META_MANIFEST_BRANCH"],
-        "manifest_commit": os.environ["META_MANIFEST_COMMIT"],
-        "pinned_source_manifest": "source-manifest.xml",
-        "pinned_source_manifest_sha256": os.environ["META_SOURCE_MANIFEST_SHA256"],
-        "manifest_trim": {
-            "profile": os.environ["META_TRIM_PROFILE"],
-            "local_manifest": "ci-trim-manifest.xml",
-            "local_manifest_sha256": os.environ["META_TRIM_MANIFEST_SHA256"],
-        },
-    },
-    "device_tree": {
-        "repository": os.environ["META_DEVICE_TREE_REPO"],
-        "branch": os.environ["META_DEVICE_TREE_BRANCH"],
-        "commit": os.environ["META_DEVICE_TREE_COMMIT"],
-        "property_adjustment_report": "device-tree-property-adjustment.json",
-        "property_adjustment_report_sha256": os.environ[
-            "META_DEVICE_TREE_PROPERTY_REPORT_SHA256"
-        ],
-    },
-    "selinux": {
-        "runtime_mode": os.environ["META_SELINUX_RUNTIME_MODE"],
-        "configuration_report": "selinux-configuration.json",
-        "configuration_report_sha256": os.environ[
-            "META_SELINUX_CONFIGURATION_REPORT_SHA256"
-        ],
-        "audit_report": "selinux-audit.json",
-        "audit_report_sha256": os.environ["META_SELINUX_AUDIT_REPORT_SHA256"],
-        "device_validation": "not_performed",
-    },
-    "build": {
-        "base": os.environ["META_MANIFEST_BRANCH"],
-        "android_release_config": os.environ["META_ANDROID_RELEASE_CONFIG"],
-        "android_build_variant": os.environ["META_ANDROID_VARIANT"],
-        "fox_build_type": os.environ["META_FOX_BUILD_TYPE"],
-        "fox_variant": os.environ["META_FOX_VARIANT"],
-        "lunch_target": os.environ["META_LUNCH_TARGET"],
-        "targets": ["adbd", os.environ["META_BUILD_TARGET"]],
-        "release_tag": os.environ["META_RELEASE_TAG"],
-        "build_date": os.environ["META_BUILD_DATE"],
-        "build_date_iso": os.environ["META_BUILD_DATE_ISO"],
-        "build_time": os.environ["META_BUILD_TIME"],
-        "started_at": os.environ["META_BUILD_STARTED_AT"],
-        "finished_at": os.environ["META_BUILD_FINISHED_AT"],
-        "duration_seconds": int(os.environ["META_BUILD_DURATION_SECONDS"]),
-        "duration": os.environ["META_BUILD_DURATION_HUMAN"],
-        "timezone": os.environ["META_TIMEZONE"],
-        "workflow_run": os.environ["META_RUN_URL"],
-    },
-    "runner": {
-        "requested_image": os.environ["META_RUNNER_LABEL"],
-        "resolved_image": os.environ["META_IMAGE_OS"],
-        "image_version": os.environ["META_IMAGE_VERSION"],
-        "architecture": os.environ["META_RUNNER_ARCH"],
-    },
-    "artifacts": [
-        {
-            "name": os.environ["META_ZIP_NAME"],
-            "kind": "OrangeFox flashable recovery installer",
-            "size_bytes": int(os.environ["META_ZIP_SIZE_BYTES"]),
-            "md5": os.environ["META_ZIP_MD5"],
-            "sha256": os.environ["META_ZIP_SHA256"],
-        },
-        {
-            "name": os.environ["META_IMAGE_NAME"],
-            "kind": "recovery.img for the dedicated recovery partition",
-            "size_bytes": int(os.environ["META_IMAGE_SIZE_BYTES"]),
-            "md5": os.environ["META_IMAGE_MD5"],
-            "sha256": os.environ["META_IMAGE_SHA256"],
-        },
-    ],
-}
-output = Path(sys.argv[1])
-output.write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-PY
-
-cat > "$ARTIFACT_DIR/release-notes.md" <<EOF
-# 🦊 OrangeFox Recovery · Xiaomi miatoll
-
-> ✨ **OrangeFox ${FOX_VERSION}** · **${FOX_BUILD_TYPE}** · **${FOX_VARIANT}** · **${BUILD_DATE_ISO}**
->
-> 🛡️ Dedicated recovery image for **miatoll**. Verified against the **128 MiB recovery-partition limit**.
-
-## 🧭 Build overview
-
-| Detail | Build information |
-|---|---|
-| 📱 Device | **${DEVICE_CODENAME}** · Qualcomm SM7125 / atoll |
-| 🦊 OrangeFox type | **${FOX_BUILD_TYPE}** · reported by \`ro.orangefox.type\` |
-| 🧬 OrangeFox variant | **${FOX_VARIANT}** |
-| 🦊 OrangeFox version | **${FOX_VERSION}** |
-| 🧩 Codebase | **${FOX_CODEBASE}** |
-| 🎛️ Android lunch target | **${LUNCH_TARGET}** |
-| 🔒 Recovery SELinux mode | **${SELINUX_RUNTIME_MODE}** · compiled policy and image command line audited |
-| 🧰 Make targets | **\`adbd recoveryimage\`** — recovery only |
-| 🌳 Device tree | **${ACTUAL_TREE_BRANCH}** · \`${DEVICE_TREE_COMMIT}\` |
-| 🧩 OrangeFox manifest | **${SYNC_BRANCH}** · \`${MANIFEST_COMMIT}\` |
-| 🖥️ Runner image | **${META_RUNNER_IMAGE}** |
-| 🕒 Built | **${BUILD_DATE_ISO}** · **${BUILD_TIME}** |
-| ⏱️ Duration | **${BUILD_DURATION_HUMAN}** |
-| 🔎 Workflow | ${WORKFLOW_RUN_MARKDOWN} |
-
-## 📥 Release downloads
-
-| Asset | Purpose | Size | MD5 |
-|---|---|---:|---|
-| **${ZIP_NAME}** | Flashable OrangeFox installer | ${ZIP_SIZE_HUMAN} | \`${ZIP_MD5}\` |
-| **${IMAGE_NAME}** | Dedicated-partition \`recovery.img\` | ${IMAGE_SIZE_HUMAN} | \`${IMAGE_MD5}\` |
-
-\`MD5SUMS.txt\` contains checksums for both binaries. Verify before flashing:
-
-\`\`\`sh
-md5sum -c MD5SUMS.txt
-\`\`\`
-
-## 🛡️ Device layout & flashing
-
-miatoll uses **dynamic partitions** on an **A-only** layout with a dedicated **128 MiB recovery partition**. This workflow builds \`recoveryimage\`—never \`bootimage\`—and rejects an image larger than **134,217,728 bytes**. The image is for the recovery partition, **not** the boot partition.
-
-\`\`\`sh
-fastboot flash recovery ${IMAGE_NAME}
-\`\`\`
-
-The device tree's FBEv2 kernel payload is **Image.gz + Android DTBO + raw FDT \`dtb\`**, passed directly to mkbootimg as \`--dtb\`.
-
-The build expects recovery SELinux mode **${SELINUX_RUNTIME_MODE}** and audits the compiled policy plus the final recovery-image command line. This is a build-time check only; **runtime SELinux enforcement was not validated on a device**.
-
-> ⚠️ Confirm your exact device model, review device-specific installation instructions, keep a full backup, and verify the published MD5 before flashing. Installation is at your own risk.
-EOF
+section 'Verify the complete release bundle before upload'
+run_logged /usr/bin/python3 -B "$WORKSPACE/scripts/verify_release_bundle.py" \
+  "$ARTIFACT_DIR" "$RELEASE_TAG" "$FOX_BUILD_TYPE"
 
 log 'Staged recovery outputs:'
 du -h -- "$ARTIFACT_DIR/$ZIP_NAME" "$ARTIFACT_DIR/$IMAGE_NAME" \
@@ -871,6 +797,7 @@ du -h -- "$ARTIFACT_DIR/$ZIP_NAME" "$ARTIFACT_DIR/$IMAGE_NAME" \
   | tee -a "$BUILD_LOG"
 log "OrangeFox ${FOX_VERSION} · ${FOX_BUILD_TYPE} · ${FOX_VARIANT}; tag ${RELEASE_TAG}; duration ${BUILD_DURATION_HUMAN}."
 
+section 'Write workflow outputs and finalize build summary'
 write_output 'release_tag' "$RELEASE_TAG"
 write_output 'artifact_name' "$ARTIFACT_NAME"
 write_output 'orangefox_version' "$FOX_VERSION"
@@ -920,4 +847,5 @@ if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
   } >> "$GITHUB_STEP_SUMMARY"
 fi
 
+finish_current_phase
 log 'Build, artifact packaging, and checksum generation completed successfully.'

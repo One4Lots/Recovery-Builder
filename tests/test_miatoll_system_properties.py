@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import io
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
+from unittest.mock import patch
 
+from scripts import align_miatoll_system_properties as property_alignment
 from scripts.align_miatoll_system_properties import (
     PropertyAlignmentError,
     align_system_property,
@@ -103,6 +107,76 @@ class MiatollSystemPropertyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary_directory:
             system_prop = Path(temporary_directory) / "system.prop"
             original = "ro.adb.secure=0\nro.adb.secure=1\n"
+            system_prop.write_text(original, encoding="utf-8")
+
+            with self.assertRaisesRegex(PropertyAlignmentError, "multiple"):
+                align_system_property(system_prop, "user", DEVICE_TREE_COMMIT)
+
+            self.assertEqual(system_prop.read_text(encoding="utf-8"), original)
+
+    def test_cli_rolls_back_property_change_if_provenance_write_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            system_prop = Path(temporary_directory) / "system.prop"
+            report_path = Path(temporary_directory) / "reports/property.json"
+            original = "ro.adb.secure=0\n"
+            system_prop.write_text(original, encoding="utf-8")
+            atomic_write = property_alignment._atomic_write_file
+
+            def fail_report_write(path: Path, value: bytes) -> None:
+                if path == report_path:
+                    raise OSError("simulated provenance disk error")
+                atomic_write(path, value)
+
+            with (
+                patch.object(
+                    property_alignment,
+                    "_atomic_write_file",
+                    side_effect=fail_report_write,
+                ),
+                redirect_stderr(io.StringIO()),
+            ):
+                result = property_alignment.main(
+                    [
+                        str(system_prop),
+                        "--android-variant",
+                        "user",
+                        "--device-tree-commit",
+                        DEVICE_TREE_COMMIT,
+                        "--report",
+                        str(report_path),
+                    ]
+                )
+
+            self.assertEqual(result, 1)
+            self.assertEqual(system_prop.read_text(encoding="utf-8"), original)
+            self.assertFalse(report_path.exists())
+
+    def test_report_path_cannot_replace_the_device_property_file(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            system_prop = Path(temporary_directory) / "system.prop"
+            original = "ro.adb.secure=0\n"
+            system_prop.write_text(original, encoding="utf-8")
+
+            with redirect_stderr(io.StringIO()):
+                result = property_alignment.main(
+                    [
+                        str(system_prop),
+                        "--android-variant",
+                        "user",
+                        "--device-tree-commit",
+                        DEVICE_TREE_COMMIT,
+                        "--report",
+                        str(system_prop),
+                    ]
+                )
+
+            self.assertEqual(result, 1)
+            self.assertEqual(system_prop.read_text(encoding="utf-8"), original)
+
+    def test_identical_duplicate_assignments_are_also_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            system_prop = Path(temporary_directory) / "system.prop"
+            original = "ro.adb.secure=1\nro.adb.secure=1\n"
             system_prop.write_text(original, encoding="utf-8")
 
             with self.assertRaisesRegex(PropertyAlignmentError, "multiple"):

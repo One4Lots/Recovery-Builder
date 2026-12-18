@@ -8,8 +8,10 @@ import json
 import re
 import sys
 import zipfile
+import zlib
 from datetime import date
 from pathlib import Path
+from typing import NoReturn
 
 VERSION_PATTERN = re.compile(r"R[0-9]+(?:\.[0-9]+)+(?:_[A-Za-z0-9.+-]+)?\Z")
 ZIP_NAME_PATTERN = re.compile(
@@ -31,19 +33,86 @@ class PropertyValidationError(ValueError):
     """The compiled OrangeFox build does not report the selected identity."""
 
 
-def fail(message: str) -> None:
+def fail(message: str) -> NoReturn:
     raise PropertyValidationError(message)
+
+
+def _has_symlink_component(root: Path, relative_path: Path) -> bool:
+    if root.is_symlink():
+        return True
+    current = root
+    for component in relative_path.parts:
+        current /= component
+        if current.is_symlink():
+            return True
+    return False
 
 
 def _source_contract(source_root: Path) -> None:
     recovery_source = source_root / "bootable/recovery"
     type_source = recovery_source / "twrp.cpp"
     flags_source = recovery_source / "orangefox.mk"
-    if not type_source.is_file() or not flags_source.is_file():
-        fail("OrangeFox recovery source is missing twrp.cpp or orangefox.mk.")
+    android_makefile = recovery_source / "Android.mk"
+    source_files = (type_source, flags_source, android_makefile)
+    if not source_root.is_dir() or source_root.is_symlink():
+        fail(f"OrangeFox source root is missing or unsafe: {source_root}")
+    if any(
+        _has_symlink_component(source_root, path.relative_to(source_root))
+        for path in source_files
+    ):
+        fail("OrangeFox recovery source files must not use symlinked paths.")
+    if not all(path.is_file() for path in source_files):
+        fail(
+            "OrangeFox recovery source is missing Android.mk, twrp.cpp, or orangefox.mk."
+        )
 
     twrp_text = type_source.read_text(encoding="utf-8", errors="replace")
     flags_text = flags_source.read_text(encoding="utf-8", errors="replace")
+    android_text = android_makefile.read_text(encoding="utf-8", errors="replace")
+    # Ignore comments so stale examples cannot satisfy the source contract.
+    twrp_text = re.sub(r"/\*.*?\*/|//[^\r\n]*", "", twrp_text, flags=re.DOTALL)
+    flags_text = re.sub(r"(?m)#.*$", "", flags_text)
+    android_text = re.sub(r"(?m)#.*$", "", android_text)
+    logical_makefile = re.sub(r"\\\r?\n[ \t]*", " ", android_text)
+    clear_vars = re.compile(r"^\s*include\s+\$\(\s*CLEAR_VARS\s*\)\s*$")
+    build_executable = re.compile(r"^\s*include\s+\$\(\s*BUILD_EXECUTABLE\s*\)\s*$")
+    module_blocks: list[str] = []
+    active_block: list[str] | None = None
+    for line in logical_makefile.splitlines():
+        if clear_vars.fullmatch(line):
+            active_block = [line]
+            continue
+        if active_block is not None:
+            active_block.append(line)
+            if build_executable.fullmatch(line):
+                module_blocks.append("\n".join(active_block))
+                active_block = None
+
+    recovery_blocks = [
+        block
+        for block in module_blocks
+        if re.search(r"(?m)^\s*LOCAL_MODULE\s*:?=\s*recovery\s*$", block)
+    ]
+    if len(recovery_blocks) != 1:
+        fail(
+            "OrangeFox's Android.mk must define exactly one recovery executable module."
+        )
+    recovery_block = recovery_blocks[0]
+
+    if not re.search(r"(?ms)^\s*LOCAL_SRC_FILES\s*:?=.*?\btwrp\.cpp\b", recovery_block):
+        fail("OrangeFox's recovery module does not compile bootable/recovery/twrp.cpp.")
+    if not re.search(
+        r"(?m)^\s*LOCAL_MODULE_PATH\s*:?=\s*\$\(TARGET_RECOVERY_ROOT_OUT\)/system/bin\s*$",
+        recovery_block,
+    ):
+        fail(
+            "OrangeFox's recovery module is not installed in the audited recovery root."
+        )
+    if not re.search(
+        r"(?m)^\s*include\s+\$\(LOCAL_PATH\)/orangefox\.mk\s*$",
+        recovery_block,
+    ):
+        fail("OrangeFox's recovery module does not include orangefox.mk.")
     if not re.search(
         r'property_set\s*\(\s*"ro\.orangefox\.type"\s*,\s*FOX_BUILD_TYPE\s*\)',
         twrp_text,
@@ -242,7 +311,15 @@ def inspect_orangefox_build(
             if UPDATER_BINARY not in archive.namelist():
                 fail("OrangeFox installer ZIP has no standard update-binary.")
             updater = archive.read(UPDATER_BINARY)
-    except (OSError, zipfile.BadZipFile, KeyError) as exc:
+    except (
+        OSError,
+        zipfile.BadZipFile,
+        KeyError,
+        RuntimeError,
+        NotImplementedError,
+        EOFError,
+        zlib.error,
+    ) as exc:
         fail(f"Could not inspect the OrangeFox installer ZIP ({type(exc).__name__}).")
     if version.encode("ascii") not in updater:
         fail("The full OrangeFox release version is not embedded in the installer ZIP.")
@@ -280,16 +357,63 @@ def _append_github_output(path: Path, properties: dict[str, str]) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("product_out", type=Path)
-    parser.add_argument("installer_zip", type=Path)
-    parser.add_argument("source_root", type=Path)
-    parser.add_argument("--expected-build-type", required=True)
-    parser.add_argument("--expected-variant", default="FBEv2")
-    parser.add_argument("--expected-device", default="miatoll")
-    parser.add_argument("--expected-source-branch", default="fox_16.0")
-    parser.add_argument("--json-output", type=Path, required=True)
+    parser.add_argument("product_out", type=Path, nargs="?")
+    parser.add_argument("installer_zip", type=Path, nargs="?")
+    parser.add_argument("source_root", type=Path, nargs="?")
+    parser.add_argument(
+        "--source-only",
+        type=Path,
+        metavar="SOURCE_ROOT",
+        help="validate the synced OrangeFox source contract without inspecting build outputs",
+    )
+    parser.add_argument("--expected-build-type")
+    parser.add_argument("--expected-variant")
+    parser.add_argument("--expected-device")
+    parser.add_argument("--expected-source-branch")
+    parser.add_argument("--json-output", type=Path)
     parser.add_argument("--github-output", type=Path)
     args = parser.parse_args(argv)
+
+    if args.source_only is not None:
+        if any(
+            value is not None
+            for value in (
+                args.product_out,
+                args.installer_zip,
+                args.source_root,
+                args.expected_build_type,
+                args.expected_variant,
+                args.expected_device,
+                args.expected_source_branch,
+                args.json_output,
+                args.github_output,
+            )
+        ):
+            parser.error(
+                "--source-only cannot be combined with build-output arguments."
+            )
+        try:
+            _source_contract(args.source_only)
+        except (OSError, PropertyValidationError) as exc:
+            print(f"::error::{exc}", file=sys.stderr)
+            return 1
+        print(f"Verified OrangeFox recovery source contract in {args.source_only}.")
+        return 0
+
+    if any(
+        value is None
+        for value in (
+            args.product_out,
+            args.installer_zip,
+            args.source_root,
+            args.expected_build_type,
+            args.json_output,
+        )
+    ):
+        parser.error(
+            "build-output mode requires PRODUCT_OUT, INSTALLER_ZIP, SOURCE_ROOT, "
+            "--expected-build-type, and --json-output."
+        )
 
     try:
         properties = inspect_orangefox_build(
@@ -297,9 +421,11 @@ def main(argv: list[str] | None = None) -> int:
             args.installer_zip,
             args.source_root,
             args.expected_build_type,
-            args.expected_variant,
-            args.expected_device,
-            args.expected_source_branch,
+            args.expected_variant if args.expected_variant is not None else "FBEv2",
+            args.expected_device if args.expected_device is not None else "miatoll",
+            args.expected_source_branch
+            if args.expected_source_branch is not None
+            else "fox_16.0",
         )
         args.json_output.parent.mkdir(parents=True, exist_ok=True)
         args.json_output.write_text(

@@ -47,19 +47,88 @@ class MinimalManifestTests(unittest.TestCase):
             prepare_minimal_manifest.REQUIRED_SOURCE_PATHS,
         )
 
+    def test_manifest_writer_refuses_a_symlink_destination(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            target = root / "target.xml"
+            target.write_text("<manifest />\n", encoding="utf-8")
+            destination = root / "local-manifest.xml"
+            destination.symlink_to(target)
+
+            with self.assertRaisesRegex(ValueError, "symlinked local manifest"):
+                prepare_minimal_manifest.write_local_manifest(destination)
+
+            self.assertEqual(target.read_text(encoding="utf-8"), "<manifest />\n")
+
     def test_source_tree_guard_accepts_all_required_paths_and_no_trim_targets(
         self,
     ) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             source_root = Path(temporary_directory)
             for relative_path in prepare_minimal_manifest.REQUIRED_SOURCE_PATHS:
-                (source_root / relative_path).mkdir(parents=True, exist_ok=True)
+                path = source_root / relative_path
+                if relative_path in prepare_minimal_manifest.REQUIRED_SOURCE_FILES:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(b"fixture")
+                else:
+                    path.mkdir(parents=True, exist_ok=True)
 
             missing, remaining = prepare_minimal_manifest.inspect_source_tree(
                 source_root
             )
 
         self.assertEqual(missing, [])
+        self.assertEqual(remaining, [])
+
+    def test_source_tree_guard_rejects_required_paths_with_the_wrong_type(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            source_root = Path(temporary_directory)
+            for relative_path in prepare_minimal_manifest.REQUIRED_SOURCE_PATHS:
+                path = source_root / relative_path
+                if relative_path in prepare_minimal_manifest.REQUIRED_SOURCE_FILES:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(b"fixture")
+                else:
+                    path.mkdir(parents=True, exist_ok=True)
+            (source_root / "build/envsetup.sh").unlink()
+            (source_root / "build/envsetup.sh").mkdir()
+
+            missing, remaining = prepare_minimal_manifest.inspect_source_tree(
+                source_root
+            )
+
+        self.assertIn("build/envsetup.sh", missing)
+        self.assertEqual(remaining, [])
+
+    def test_source_tree_guard_rejects_symlinked_required_path_ancestors(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source_root = root / "source"
+            source_root.mkdir()
+            external_build = root / "external-build"
+            (external_build / "make").mkdir(parents=True)
+            (external_build / "soong").mkdir()
+            (external_build / "envsetup.sh").write_bytes(b"fixture")
+
+            for relative_path in prepare_minimal_manifest.REQUIRED_SOURCE_PATHS:
+                if relative_path.startswith("build/"):
+                    continue
+                path = source_root / relative_path
+                if relative_path in prepare_minimal_manifest.REQUIRED_SOURCE_FILES:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(b"fixture")
+                else:
+                    path.mkdir(parents=True, exist_ok=True)
+            (source_root / "build").symlink_to(external_build, target_is_directory=True)
+
+            missing, remaining = prepare_minimal_manifest.inspect_source_tree(
+                source_root
+            )
+
+        self.assertEqual(
+            {"build/envsetup.sh", "build/make", "build/soong"} & set(missing),
+            {"build/envsetup.sh", "build/make", "build/soong"},
+        )
         self.assertEqual(remaining, [])
 
     def test_source_tree_guard_reports_missing_and_untrimmed_paths(self) -> None:

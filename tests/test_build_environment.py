@@ -101,6 +101,61 @@ class BuildEnvironmentTests(unittest.TestCase):
         self.assertIn('"$ARTIFACT_DIR/device-tree-property-adjustment.json"', script)
         self.assertIn("artifacts/device-tree-property-adjustment.json", workflow)
 
+    def test_pinned_recovery_source_is_preflighted_before_full_sync_and_compile(
+        self,
+    ) -> None:
+        script = BUILD_SCRIPT.read_text(encoding="utf-8")
+        preflight_section = script.index(
+            "section 'Preflight pinned OrangeFox recovery source before the full manifest sync'"
+        )
+        partial_sync = script.index(
+            'repo sync "${recovery_sync_args[@]}" bootable/recovery',
+            preflight_section,
+        )
+        source_audit = script.index('--source-only "$SRC_DIR"', partial_sync)
+        full_sync = script.index(
+            "section 'Shallow-sync the trimmed manifest", preflight_section
+        )
+        commit_comparison = script.index(
+            '"$RECOVERY_SOURCE_COMMIT" == "$RECOVERY_PREFLIGHT_COMMIT"', full_sync
+        )
+        compile_start = script.index('run_logged mka -j"$BUILD_JOBS"')
+
+        self.assertLess(preflight_section, partial_sync)
+        self.assertLess(partial_sync, source_audit)
+        self.assertLess(source_audit, full_sync)
+        self.assertLess(full_sync, commit_comparison)
+        self.assertLess(commit_comparison, compile_start)
+
+    def test_build_phases_report_elapsed_time_and_failures(self) -> None:
+        script = BUILD_SCRIPT.read_text(encoding="utf-8")
+
+        self.assertIn("CURRENT_PHASE_STARTED_AT", script)
+        self.assertIn("Completed build phase", script)
+        self.assertIn("record_phase_failure", script)
+        self.assertIn("write_phase_state failed", script)
+        self.assertIn("GITHUB_STEP_SUMMARY", script)
+
+    def test_metadata_and_release_notes_use_the_testable_artifact_writer(self) -> None:
+        script = BUILD_SCRIPT.read_text(encoding="utf-8")
+        writer = REPOSITORY_ROOT / "scripts/build_artifacts.py"
+        test = REPOSITORY_ROOT / "tests/test_build_release_notes.py"
+
+        self.assertIn("scripts/build_artifacts.py", script)
+        self.assertIn('"$ARTIFACT_DIR"', script)
+        self.assertTrue(writer.is_file())
+        self.assertIn("build_metadata", test.read_text(encoding="utf-8"))
+        self.assertNotIn('cat > "$ARTIFACT_DIR/release-notes.md" <<EOF', script)
+        self.assertNotIn(
+            "/usr/bin/python3 - \"$ARTIFACT_DIR/build-metadata.json\" <<'PY'", script
+        )
+        writer_call = script.index("scripts/build_artifacts.py")
+        verifier_call = script.index("scripts/verify_release_bundle.py")
+        output_call = script.index("write_output 'release_tag'")
+        self.assertLess(writer_call, verifier_call)
+        self.assertLess(verifier_call, output_call)
+        self.assertIn('"$ARTIFACT_DIR" "$RELEASE_TAG" "$FOX_BUILD_TYPE"', script)
+
     def test_recovery_source_gets_the_manifest_branch_label_without_changing_commit(
         self,
     ) -> None:
@@ -117,6 +172,10 @@ class BuildEnvironmentTests(unittest.TestCase):
         self.assertLess(branch_section, manifest_section)
         self.assertLess(branch_section, envsetup_section)
         self.assertIn(
+            "status --porcelain --untracked-files=all",
+            branch_setup,
+        )
+        self.assertIn(
             'switch --force-create "$SYNC_BRANCH" "$RECOVERY_SOURCE_COMMIT"',
             branch_setup,
         )
@@ -128,6 +187,18 @@ class BuildEnvironmentTests(unittest.TestCase):
         self.assertIn('--expected-source-branch "$SYNC_BRANCH"', script)
         self.assertIn("recovery_worktree_branch", script)
         self.assertIn('"FOX_BUILD_TYPE=$EXPECTED_FOX_BUILD_TYPE"', script)
+
+    def test_gzip_preflight_accepts_legal_header_flags_and_later_decompresses(
+        self,
+    ) -> None:
+        script = BUILD_SCRIPT.read_text(encoding="utf-8")
+        selinux_config = (
+            REPOSITORY_ROOT / "scripts/configure_miatoll_selinux.py"
+        ).read_text(encoding="utf-8")
+
+        self.assertIn('od -An -tx1 -N3 "$KERNEL_DIR/Image.gz"', script)
+        self.assertIn("[[ \"$IMAGE_GZ_MAGIC\" == '1f8b08' ]]", script)
+        self.assertIn("gzip.decompress(raw)", selinux_config)
 
 
 if __name__ == "__main__":

@@ -8,7 +8,9 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+from scripts import configure_miatoll_selinux as selinux_config
 from scripts.configure_miatoll_selinux import (
     PERMISSIVE_RECOVERY_DOMAINS,
     SELINUX_MODES,
@@ -101,6 +103,12 @@ def configure_fixture(
 
 
 class MiatollSelinuxConfigurationTests(unittest.TestCase):
+    def test_debug_permissive_domain_contract_is_exact(self) -> None:
+        self.assertEqual(
+            PERMISSIVE_RECOVERY_DOMAINS,
+            ("recovery", "init", "logd", "adbd", "fastbootd", "ueventd"),
+        )
+
     def test_user_is_enforcing_and_debug_variants_keep_permissive_policy(self) -> None:
         for variant, expected_mode in SELINUX_MODES.items():
             with (
@@ -126,6 +134,7 @@ class MiatollSelinuxConfigurationTests(unittest.TestCase):
                 self.assertEqual(board_text.count("androidboot.selinux=permissive"), 1)
                 self.assertIn("userdebug_or_eng(`", policy_text)
                 self.assertIn("    permissive recovery;", policy_text)
+                self.assertNotIn("permissive postinstall;", policy_text)
                 self.assertEqual(report["kernel_cmdline"]["changed"], True)
                 self.assertEqual(report["recovery_policy"]["changed"], True)
                 self.assertEqual(
@@ -170,6 +179,49 @@ class MiatollSelinuxConfigurationTests(unittest.TestCase):
             self.assertEqual(board.read_bytes(), board_after_first)
             self.assertEqual(policy.read_bytes(), policy_after_first)
             self.assertTrue(first["kernel_cmdline"]["changed"])
+
+    def test_report_write_error_rolls_back_policy_source_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            board = directory / "BoardConfig.mk"
+            board.write_text(BOARD_CONFIG_SOURCE, encoding="utf-8")
+            policy = directory / "twrp.te"
+            policy.write_text(TWRP_POLICY_SOURCE, encoding="utf-8")
+            kernel, dtb, dtbo = write_kernel_fixture(directory)
+            original_board = board.read_bytes()
+            original_policy = policy.read_bytes()
+            report = directory / "selinux-configuration.json"
+            atomic_write = selinux_config._atomic_write
+
+            def fail_report_write(path: Path, value: bytes) -> None:
+                if path == report:
+                    raise SelinuxConfigurationError("injected report write failure")
+                atomic_write(path, value)
+
+            with (
+                patch(
+                    "scripts.configure_miatoll_selinux._atomic_write",
+                    side_effect=fail_report_write,
+                ),
+                self.assertRaisesRegex(
+                    SelinuxConfigurationError, "injected report write failure"
+                ),
+            ):
+                configure_miatoll_selinux(
+                    board,
+                    policy,
+                    kernel,
+                    dtb,
+                    dtbo,
+                    "userdebug",
+                    DEVICE_TREE_COMMIT,
+                    SYSTEM_SEPOLICY_COMMIT,
+                    report,
+                )
+
+            self.assertEqual(board.read_bytes(), original_board)
+            self.assertEqual(policy.read_bytes(), original_policy)
+            self.assertFalse(report.exists())
 
     def test_partial_policy_change_fails_without_editing_board_config(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -244,6 +296,45 @@ class MiatollSelinuxConfigurationTests(unittest.TestCase):
 
             self.assertEqual(board.read_bytes(), original_board)
             self.assertEqual(policy.read_bytes(), original_policy)
+
+    def test_corrupt_outer_or_embedded_gzip_returns_a_configuration_error(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            board = directory / "BoardConfig.mk"
+            board.write_text(BOARD_CONFIG_SOURCE, encoding="utf-8")
+            policy = directory / "twrp.te"
+            policy.write_text(TWRP_POLICY_SOURCE, encoding="utf-8")
+            kernel, dtb, dtbo = write_kernel_fixture(directory)
+            original_board = board.read_bytes()
+            original_policy = policy.read_bytes()
+            corrupt_payloads = {
+                "outer gzip stream": bytes((0x1F, 0x8B, 0x08, 0x00))
+                + bytes([0xFF]) * 20,
+                "embedded IKCONFIG stream": gzip.compress(
+                    b"kernel-body" + b"IKCFG_ST" + bytes([0xFF]) * 20 + b"IKCFG_ED"
+                ),
+            }
+
+            for label, payload in corrupt_payloads.items():
+                with self.subTest(payload=label):
+                    kernel.write_bytes(payload)
+                    with self.assertRaisesRegex(
+                        SelinuxConfigurationError,
+                        "could not decompress|IKCONFIG is malformed",
+                    ):
+                        configure_miatoll_selinux(
+                            board,
+                            policy,
+                            kernel,
+                            dtb,
+                            dtbo,
+                            "user",
+                            DEVICE_TREE_COMMIT,
+                            SYSTEM_SEPOLICY_COMMIT,
+                            directory / "report.json",
+                        )
+                    self.assertEqual(board.read_bytes(), original_board)
+                    self.assertEqual(policy.read_bytes(), original_policy)
 
     def test_boot_overlay_with_static_permissive_override_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

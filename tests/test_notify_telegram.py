@@ -102,6 +102,8 @@ class TelegramZipUploadTests(unittest.TestCase):
             ("FOX_CODEBASE", "2026-12-11 (39d5a53)\nextra"),
             ("FOX_CODEBASE", "2026-13-11 (39d5a53)"),
             ("BUILD_TIME", "09:42 PM UTC"),
+            ("BUILD_TIME", "09:42 PM UTC+00:00 (Asia/Dhaka)"),
+            ("BUILD_TIME", "99:42 PM UTC+06:00 (Asia/Dhaka)"),
             ("BUILD_DATE", "17/12/2026"),
         ):
             with self.subTest(key=key):

@@ -26,7 +26,7 @@ FOX_CODEBASE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} \([0-9a-f]{7,40}\)\Z")
 MD5_HEX = re.compile(r"[0-9a-f]{32}\Z")
 CHAT_ID = re.compile(r"(?:-?[0-9]{1,20}|@[A-Za-z0-9_]{5,32})\Z")
 TIME_TEXT = re.compile(
-    r"[0-9]{2}:[0-9]{2} (?:AM|PM) UTC[+-][0-9]{2}:[0-9]{2} \(Asia/Dhaka\)\Z"
+    r"(?:0[1-9]|1[0-2]):[0-5][0-9] (?:AM|PM) UTC\+06:00 \(Asia/Dhaka\)\Z"
 )
 
 
